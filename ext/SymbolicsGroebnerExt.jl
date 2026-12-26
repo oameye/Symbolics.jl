@@ -9,16 +9,16 @@ import Symbolics.Bijections
 import Symbolics: SymbolicUtils
 import Symbolics: DP, MP
 
-function Symbolics.groebner_basis(polynomials::Vector{Num}; ordering=InputOrdering(), kwargs...)
+function Symbolics.groebner_basis(polynomials::Vector{<:Symbolics.SymbolicScalar}; ordering = InputOrdering(), kwargs...)
     polynoms, poly_to_bs = Symbolics.symbol_to_poly(polynomials)
     basis = groebner_basis_poly(polynoms, poly_to_bs; ordering, kwargs...)
-    Symbolics.poly_to_symbol(basis, poly_to_bs)
+    return Symbolics.poly_to_symbol(basis, poly_to_bs)
 end
 
-function groebner_basis_poly(polynoms::Vector{<:DP.Polynomial}, poly_to_bs::Bijections.Bijection; ordering=InputOrdering(), kwargs...)
+function groebner_basis_poly(polynoms::Vector{<:MP.AbstractPolynomial}, poly_to_bs::Bijections.Bijection; ordering = InputOrdering(), kwargs...)
     bs_to_poly = Bijections.active_inv(poly_to_bs)
     ordering = Groebner.ordering_transform(ordering, bs_to_poly)
-    return Groebner.groebner(polynoms; ordering=ordering, kwargs...)
+    return Groebner.groebner(polynoms; ordering = ordering, kwargs...)
 end
 
 """
@@ -42,9 +42,9 @@ julia> @variables x y;
 julia> is_groebner_basis([x^2 - y^2, x*y^2 + x, y^3 + y])
 ```
 """
-function Symbolics.is_groebner_basis(polynomials::Vector{<:Union{Num, BasicSymbolic}}; kwargs...)
+function Symbolics.is_groebner_basis(polynomials::Vector{<:Union{Symbolics.SymbolicScalar, BasicSymbolic}}; kwargs...)
     polynoms, _ = Symbolics.symbol_to_poly(polynomials)
-    Groebner.isgroebner(polynoms; kwargs...)
+    return Groebner.isgroebner(polynoms; kwargs...)
 end
 
 ### Solver ###
@@ -63,13 +63,13 @@ function nemo_crude_evaluate(poly::Nemo.MPolyRingElem, varmap)
         end
         new_poly += new_term
     end
-    new_poly
+    return new_poly
 end
 
 function nemo_crude_evaluate(poly::Nemo.FracElem, varmap)
     num = nemo_crude_evaluate(numerator(poly), varmap)
     den = nemo_crude_evaluate(denominator(poly), varmap)
-    if num isa Num || den isa Num
+    return if num isa Symbolics.SymbolicScalar || den isa Symbolics.SymbolicScalar
         num / den
     else
         num // den
@@ -77,7 +77,7 @@ function nemo_crude_evaluate(poly::Nemo.FracElem, varmap)
 end
 
 function nemo_crude_evaluate(poly::Nemo.ZZRingElem, varmap)
-    BigInt(poly)
+    return BigInt(poly)
 end
 
 function gen_separating_var(vars)
@@ -93,7 +93,7 @@ function gen_separating_var(vars)
 end
 
 # Given a GB in k[params][vars] produces a GB in k(params)[vars]
-function demote(gb, gb_as_poly, bs_to_poly, vars::Vector{Num}, params::Vector{Num})
+function demote(gb, gb_as_poly, bs_to_poly, vars::Vector{<:Symbolics.SymbolicScalar}, params::Vector{<:Symbolics.SymbolicScalar})
     length(gb) == 1 && SymbolicUtils._isone(gb[1]) && return gb
     isequal(gb, [1]) && return gb
     # gb = Symbolics.wrap.(SymbolicUtils.toterm.(gb))
@@ -108,11 +108,11 @@ function demote(gb, gb_as_poly, bs_to_poly, vars::Vector{Num}, params::Vector{Nu
     nemo_gb = [poly(pvar_to_nemo) for poly in gb_as_poly]
 
     nemo_vars = view(nemo_all_vars, 1:length(vars))
-    nemo_params = view(nemo_all_vars, length(vars)+1:length(all_vars))
+    nemo_params = view(nemo_all_vars, (length(vars) + 1):length(all_vars))
 
     ring_flat = parent(nemo_vars[1])
     ring_param, params_demoted = Nemo.polynomial_ring(Nemo.base_ring(ring_flat), map(string, nemo_params))
-    ring_demoted, vars_demoted = Nemo.polynomial_ring(Nemo.fraction_field(ring_param), map(string, nemo_vars), internal_ordering=:lex)
+    ring_demoted, vars_demoted = Nemo.polynomial_ring(Nemo.fraction_field(ring_param), map(string, nemo_vars), internal_ordering = :lex)
     varmap = Dict(vcat(nemo_vars .=> vars_demoted, nemo_params .=> params_demoted))
     gb_demoted = map(f -> ring_demoted(nemo_crude_evaluate(f, varmap)), nemo_gb)
     result = empty(gb_demoted)
@@ -134,7 +134,7 @@ function demote(gb, gb_as_poly, bs_to_poly, vars::Vector{Num}, params::Vector{Nu
     sym_to_nemo = Dict(all_vars .=> [vars_demoted; params_demoted])
     nemo_to_sym = Dict(v => k for (k, v) in sym_to_nemo)
 
-    final_result = Num[]
+    final_result = Symbolics.SymbolicScalar[]
 
     for i in eachindex(result)
 
@@ -147,18 +147,18 @@ function demote(gb, gb_as_poly, bs_to_poly, vars::Vector{Num}, params::Vector{Nu
         end
         push!(final_result, poly)
     end
-        
-    final_result
+
+    return final_result
 end
 
-function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, warns=true)
+function solve_zerodim(eqs::Vector, vars::Vector{<:Symbolics.SymbolicScalar}; dropmultiplicity = true, warns = true)
     # Reference: Rouillier, F. Solving Zero-Dimensional Systems
     # Through the Rational Univariate Representation.
     # AAECC 9, 433–461 (1999). https://doi.org/10.1007/s002000050114
-    
+
     rng = Groebner.Random.Xoshiro(42)
     all_indeterminates = collect(reduce(union!, map(Symbolics.get_variables, eqs)))
-    params = map(Symbolics.Num, setdiff(all_indeterminates, vars))
+    params = Symbolics.SymbolicScalar[Symbolics.wrap(v) for v in setdiff(all_indeterminates, vars)]
 
     # Use a new variable to separate the input polynomials (Reference above)
     new_var = gen_separating_var(vars)
@@ -175,8 +175,8 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
     while generating
         new_eqs = copy(eqs)
         separating_form = new_var
-        for i = 1:(old_len)
-            separating_form += BigInt(rand(rng, -n_iterations:n_iterations))*vars[i]
+        for i in 1:(old_len)
+            separating_form += BigInt(rand(rng, -n_iterations:n_iterations)) * vars[i]
         end
 
         if isequal(separating_form, new_var)
@@ -222,7 +222,7 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
             for i in eachindex(new_eqs)[2:end]
                 present_vars = setdiff(Symbolics.get_variables(new_eqs[i]), new_var)
                 present_vars = setdiff(present_vars, params)
-                isempty(present_vars) && (generating = false; break;)
+                isempty(present_vars) && (generating = false; break)
                 var_i = first(present_vars)
                 condition1 = length(present_vars) == 1
                 condition2 = Symbolics.degree(new_eqs[i], var_i) == 1
@@ -231,7 +231,7 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
         end
 
         # non-cyclic case
-        if n_iterations > 10 
+        if n_iterations > 10
             warns && @warn("symbolic_solve can not currently solve this system of polynomials.")
             return nothing
         end
@@ -246,13 +246,13 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
     vars_in_1 = Symbolics.get_variables(new_eqs[1])
     setdiff!(vars_in_1, params)
     @assert length(vars_in_1) == 1 && isequal(first(vars_in_1), new_var)
-    minpoly_sols = Symbolics.symbolic_solve(Symbolics.wrap(new_eqs[1]), new_var, dropmultiplicity=dropmultiplicity)
-    solutions = [Dict{Num, Any}(new_var => sol) for sol in minpoly_sols]
+    minpoly_sols = Symbolics.symbolic_solve(Symbolics.wrap(new_eqs[1]), new_var, dropmultiplicity = dropmultiplicity)
+    solutions = [Dict{eltype(vars), Any}(new_var => sol) for sol in minpoly_sols]
 
     new_eqs = new_eqs[2:end]
 
     # second, iterate over eqs and sub each found solution
-    # then add the roots of the remaining unknown variables 
+    # then add the roots of the remaining unknown variables
     for (i, eq) in enumerate(new_eqs)
         present_vars = setdiff!(Symbolics.get_variables(eq), params)
         present_vars = setdiff!(present_vars, new_var)
@@ -261,8 +261,8 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
         @assert Symbolics.degree(eq, var_tosolve) == 1
         @assert !isempty(solutions)
         for roots in solutions
-            subbded_eq = Symbolics.substitute(eq, Dict([new_var => roots[new_var]]); fold=Val(false))
-            subbded_eq = Symbolics.substitute(subbded_eq, Dict([var_tosolve => 0]); fold=Val(false))
+            subbded_eq = Symbolics.substitute(eq, Dict([new_var => roots[new_var]]); fold = Val(false))
+            subbded_eq = Symbolics.substitute(subbded_eq, Dict([var_tosolve => 0]); fold = Val(false))
             new_var_sols = [-subbded_eq]
             @assert length(new_var_sols) == 1
             root = new_var_sols[1]
@@ -270,7 +270,7 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
         end
     end
 
-    vars = vars[1:end-1]
+    vars = vars[1:(end - 1)]
     for roots in solutions
         delete!(roots, new_var)
     end
@@ -278,26 +278,42 @@ function solve_zerodim(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, wa
     return solutions
 end
 
-function transendence_basis(sys, vars)
-    J = Symbolics.jacobian(sys, vars)
-    x0 = Dict(v => rand(-10:10) for v in vars)
-    J_x0 = map(Symbolics.value, substitute(J, x0))
-    rk, rref = Nemo.rref(Nemo.matrix(Nemo.QQ, J_x0))
-    pivots = Int[]
-    for i in 1:length(sys)
-        col = findfirst(!iszero, rref[i, :])
-        !isnothing(col) && push!(pivots, col)
-    end
-    vars[setdiff(collect(1:length(vars)), pivots)]
+function _rand_nonzero_int(bound = 1 << 20)
+    r = rand(1:bound)
+    return ifelse(rand(Bool), r, -r)
 end
 
-function Symbolics.solve_multivar(eqs::Vector, vars::Vector{Num}; dropmultiplicity=true, warns=true)
-    sol = solve_zerodim(eqs, vars; dropmultiplicity=dropmultiplicity, warns=warns)
+function transendence_basis(sys, vars; ntrials = 3)
+    J = Symbolics.jacobian(sys, vars)
+    symbols = Symbolics.get_variables(sys)
+    best_pivots = Int[]
+    best_rank = -1
+    for _ in 1:ntrials
+        x0 = Dict(v => _rand_nonzero_int() for v in symbols)
+        J_x0 = map(Symbolics.value, substitute(J, x0))
+        rk, rref = Nemo.rref(Nemo.matrix(Nemo.QQ, J_x0))
+        pivots = Int[]
+        for i in 1:length(sys)
+            col = findfirst(!iszero, rref[i, :])
+            !isnothing(col) && push!(pivots, col)
+        end
+        if length(pivots) > best_rank
+            best_rank = length(pivots)
+            best_pivots = pivots
+        end
+    end
+    return vars[setdiff(collect(1:length(vars)), best_pivots)]
+end
+
+function Symbolics.solve_multivar(eqs::Vector, vars::Vector{<:Symbolics.SymbolicScalar}; dropmultiplicity = true, warns = true)
+    sol = solve_zerodim(eqs, vars; dropmultiplicity = dropmultiplicity, warns = warns)
     !isnothing(sol) && return sol
     tr_basis = transendence_basis(eqs, vars)
     isempty(tr_basis) && return nothing
     vars_gen = setdiff(vars, tr_basis)
-    sol = solve_zerodim(eqs, vars_gen; dropmultiplicity=dropmultiplicity, warns=warns)
+    # Empty vars_gen would send solve_zerodim into an infinite separating-form loop.
+    isempty(vars_gen) && return nothing
+    sol = solve_zerodim(eqs, vars_gen; dropmultiplicity = dropmultiplicity, warns = warns)
     sol === nothing && return nothing
     for roots in sol
         for x in tr_basis
@@ -305,7 +321,7 @@ function Symbolics.solve_multivar(eqs::Vector, vars::Vector{Num}; dropmultiplici
         end
     end
 
-    sol
+    return sol
 end
 
 end # module

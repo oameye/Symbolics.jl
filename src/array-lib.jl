@@ -7,43 +7,43 @@ inner_unwrap(x) = x isa AbstractArray ? unwrap.(x) : x
 
 function wrapper_fn_from_idxs(x::Arr{T, N}, idxs...) where {T, N}
     any(i -> i isa Union{Num, BasicSymbolic{VartypeT}, Arr}, idxs) && return identity
-    
+
     nd = _indexed_ndims(idxs...)
     return nd == 0 ? is_wrapper_type(T) ? T : identity : Arr{T, nd}
 end
 wrapper_fn_from_idxs(x::Arr{T, N}, idx::SymbolicUtils.StableIndex{Int}) where {T, N} = T
 # Wrapped array should wrap the elements too
 function Base.getindex(x::Arr{T, N}, idx::CartesianIndex{N}) where {T, N}
-    if is_wrapper_type(T)
+    return if is_wrapper_type(T)
         T(unwrap(x)[idx])
     else
         unwrap(x)[idx]
     end
 end
 function Base.getindex(x::Arr, idx...)
-    wrapper_fn_from_idxs(x, idx...)(unwrap(x)[unwrap.(idx)...])
+    return wrapper_fn_from_idxs(x, idx...)(unwrap(x)[unwrap.(idx)...])
 end
 const SymIdxT = Union{Num, BasicSymbolic{VartypeT}}
 function Base.getindex(x::Arr, idx::SymIdxT, idxs...)
-    wrapper_fn_from_idxs(x, unwrap(idx), idxs...)(unwrap(x)[unwrap(idx), unwrap.(idxs)...])
+    return wrapper_fn_from_idxs(x, unwrap(idx), idxs...)(unwrap(x)[unwrap(idx), unwrap.(idxs)...])
 end
 function Base.getindex(x::Arr, i1, idx::SymIdxT, idxs...)
-    wrapper_fn_from_idxs(x, i1, unwrap(idx), idxs...)(unwrap(x)[(i1), unwrap(idx), unwrap.(idxs)...])
+    return wrapper_fn_from_idxs(x, i1, unwrap(idx), idxs...)(unwrap(x)[(i1), unwrap(idx), unwrap.(idxs)...])
 end
 function Base.getindex(x::Arr, i1::SymIdxT, idx::SymIdxT, idxs...)
-    wrapper_fn_from_idxs(x, unwrap(i1), unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(idx), unwrap.(idxs)...])
+    return wrapper_fn_from_idxs(x, unwrap(i1), unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(idx), unwrap.(idxs)...])
 end
 function Base.getindex(x::Arr, i1, i2, idx::SymIdxT, idxs...)
-    wrapper_fn_from_idxs(x, i1, i2, unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
+    return wrapper_fn_from_idxs(x, i1, i2, unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
 end
 function Base.getindex(x::Arr, i1::SymIdxT, i2, idx::SymIdxT, idxs...)
     return wrapper_fn_from_idxs(x, unwrap(i1), i2, unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
 end
 function Base.getindex(x::Arr, i1, i2::SymIdxT, idx::SymIdxT, idxs...)
-    wrapper_fn_from_idxs(x, i1, unwrap(i2), unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
+    return wrapper_fn_from_idxs(x, i1, unwrap(i2), unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
 end
 function Base.getindex(x::Arr, i1::SymIdxT, i2::SymIdxT, idx::SymIdxT, idxs...)
-    wrapper_fn_from_idxs(x, unwrap(i1), unwrap(i2), unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
+    return wrapper_fn_from_idxs(x, unwrap(i1), unwrap(i2), unwrap(idx), idxs...)(unwrap(x)[unwrap(i1), unwrap(i2), unwrap(idx), unwrap.(idxs)...])
 end
 
 import Base: +, -, *
@@ -55,17 +55,21 @@ struct SymWrapBroadcast <: Broadcast.BroadcastStyle end
 
 Broadcast.BroadcastStyle(::Type{T}) where {T <: Arr} = SymWrapBroadcast()
 
-Broadcast.BroadcastStyle(::SymWrapBroadcast,
-    ::Broadcast.BroadcastStyle) = SymWrapBroadcast()
+Broadcast.BroadcastStyle(
+    ::SymWrapBroadcast,
+    ::Broadcast.BroadcastStyle
+) = SymWrapBroadcast()
 Broadcast.BroadcastStyle(::SymWrapBroadcast, ::Broadcast.Unknown) = SymWrapBroadcast()
-Broadcast.BroadcastStyle(::SymbolicUtils.SymBroadcast,
-    ::SymWrapBroadcast) = Broadcast.Unknown()
+Broadcast.BroadcastStyle(
+    ::SymbolicUtils.SymBroadcast,
+    ::SymWrapBroadcast
+) = Broadcast.Unknown()
 
 unwrap_broadcasts(head, args...) = (unwrap_broadcast(head), unwrap_broadcasts(args...)...)
 unwrap_broadcasts() = ()
 unwrap_broadcast(x) = unwrap(x)
 function unwrap_broadcast(bc::Broadcast.Broadcasted{SymWrapBroadcast})
-    Broadcast.Broadcasted{SymbolicUtils.SymBroadcast{VartypeT}}(bc.f, unwrap_broadcasts(bc.args...), bc.axes)
+    return Broadcast.Broadcasted{SymbolicUtils.SymBroadcast{VartypeT}}(bc.f, unwrap_broadcasts(bc.args...), bc.axes)
 end
 
 function Base.copy(bc::Broadcast.Broadcasted{SymWrapBroadcast})
@@ -198,6 +202,15 @@ for T in (
     )
     @eval Base.:(/)(A::Arr{Num, 2}, B::$T) = Arr{Num, 2}(unwrap(A) / unwrap(B))
 end
+if isdefined(LinearAlgebra, :UpperHessenberg)
+    for T in (
+            LinearAlgebra.UpperHessenberg{Num},
+            LinearAlgebra.Adjoint{Num, <:LinearAlgebra.UpperHessenberg{Num}},
+            LinearAlgebra.Transpose{Num, <:LinearAlgebra.UpperHessenberg{Num}},
+        )
+        @eval Base.:(/)(A::Arr{Num, 2}, B::$T) = Arr{Num, 2}(unwrap(A) / unwrap(B))
+    end
+end
 for T in (LinearAlgebra.Adjoint, LinearAlgebra.Transpose)
     @eval function Base.:(/)(
             A::$T{Num, <:AbstractVector}, B::Arr{Num, 2}
@@ -207,10 +220,10 @@ for T in (LinearAlgebra.Adjoint, LinearAlgebra.Transpose)
 end
 
 Base.exp(m::Matrix{Num}) = Arr{Num, 2}(exp(SConst(m)))
-Base.exp(m::Matrix{Complex{Num}}) = Arr{Complex{Num}, 2}(exp(SConst(m)))
+Base.exp(m::Matrix{Complex{Num}}) = wrap(exp(SConst(m)))
 
-function LinearAlgebra.transpose(x::Arr{T, N}) where {T, N}
-    return Arr{T, 2}(LinearAlgebra.transpose(unwrap(x)))
+function Base.transpose(x::Arr{T, N}) where {T, N}
+    return Arr{T, 2}(Base.transpose(unwrap(x)))
 end
 
 #################### MAP-REDUCE ################
@@ -243,6 +256,11 @@ for Tf in (BasicSymbolic, Any)
         end
     end
 end
+
+for Tf in (BasicSymbolic, Any)
+    @eval Base.map(f::$Tf, R::Base.ReshapedArray{T, N, <:Arr}) where {T, N} = map(f, collect(R))
+end
+
 for Tf in (BasicSymbolic, Any), Tr in (BasicSymbolic, Any)
     @eval begin
         function Base.mapreduce(f::$Tf, op::$Tr, x::Arr; kw...)
@@ -270,8 +288,8 @@ for Tf in (BasicSymbolic, Any), Tr in (BasicSymbolic, Any)
     end
 end
 
-function LinearAlgebra.dot(x::Arr{T}, y::Arr{T}) where {T}
-    T(LinearAlgebra.dot(unwrap(x), unwrap(y)))
+function LinearAlgebra.dot(x::Arr{T}, y::Arr{S}) where {T, S}
+    return promote_type(T, S)(LinearAlgebra.dot(unwrap(x), unwrap(y)))
 end
 
 #################### REGISTRATION ################
@@ -294,10 +312,53 @@ end
     ndims = ndims(x)
 end
 
-@register_symbolic LinearAlgebra.tr(x::AbstractMatrix)
+@register_array_symbolic LinearAlgebra.normalize(x::AbstractArray, p::Real) begin
+    size = size(x)
+    eltype = eltype(x)
+    ndims = ndims(x)
+    signatures = [
+        (SymbolicT, Real), (Arr, Real),
+        (AbstractArray{<:SymbolicT}, Real), (AbstractArray{<:Num}, Real),
+        (SymbolicT, Num), (Arr, Num),
+    ]
+end
+
+@inline function _array_eltype(T::Type)::SU.TypeT
+    return T <: AbstractArray ? eltype(T)::SU.TypeT : T::SU.TypeT
+end
+
+# `tr` and `logdet` of a symbolic matrix have no closed form; without this they
+# reach numeric routines and error. `logdet` is kept as an atom rather than
+# `log(det(x))` because the two differ for a negative determinant.
+for fname in (:tr, :logdet)
+    @eval @wrapped function LinearAlgebra.$fname(x::AbstractMatrix)
+        return if x isa Union{BasicSymbolic{VartypeT}, AbstractArray{BasicSymbolic{VartypeT}}}
+            cx = Const{VartypeT}(x)
+            retT = promote_symtype(LinearAlgebra.$fname, symtype(cx))
+            Term{VartypeT}(LinearAlgebra.$fname, SArgsT((cx,)); type = retT, shape = SymbolicUtils.ShapeVecT())
+        else
+            LinearAlgebra.$fname(x)
+        end
+    end
+    @eval SymbolicUtils.promote_shape(::typeof(LinearAlgebra.$fname), @nospecialize(sh::SymbolicUtils.ShapeT)) = SymbolicUtils.ShapeVecT()
+end
+function SymbolicUtils.promote_symtype(::typeof(LinearAlgebra.tr), T::SU.TypeT)::SU.TypeT
+    return T <: AbstractArray ? _array_eltype(T) : Number
+end
+function SymbolicUtils.promote_symtype(::typeof(LinearAlgebra.logdet), T::SU.TypeT)::SU.TypeT
+    if T <: AbstractArray
+        E = _array_eltype(T)
+        (E === Real || E <: Real) && return Real
+    end
+    return Number
+end
 
 # Eigenvalues of a symbolic matrix have no closed form, so `eigmax`/`eigmin`
 # build unevaluated symbolic terms (like `tr`) rather than computing numerically;
 # without this they fall through to `eigvals!`, which errors on a symbolic matrix.
 @register_symbolic LinearAlgebra.eigmax(x::AbstractMatrix)
 @register_symbolic LinearAlgebra.eigmin(x::AbstractMatrix)
+
+# The default (p = 2) operator norm is the largest singular value, which has no closed
+# form; without this it reaches `svdvals!` and errors on a symbolic matrix.
+@register_symbolic LinearAlgebra.opnorm(x::AbstractMatrix)

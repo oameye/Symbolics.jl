@@ -126,61 +126,105 @@ end
 # Fallback
 @register_derivative (f::Any)(args...) I nothing
 
+"""
+    SymbolicCallable{T}
+
+Stand-in for a symbolic function `f` whose `symtype` is `FnType{A, R, T}`, i.e. a symbolic
+representing a callable of type `T`, such as `@variables (f::T)(..)`. Derivative rules of
+`f(args...)` are looked up on `SymbolicCallable{T}` and can be registered for a supertype
+of `T`:
+
+```julia
+@register_derivative (f::SymbolicCallable{<:MyCallableStruct})(x) 1 my_derivative(f.f, x)
+```
+
+The field `f` is the symbolic function. The rule should keep it in the returned expression,
+so that the derivative is evaluated with whatever value `f` takes.
+"""
+struct SymbolicCallable{T}
+    f::SymbolicT
+end
+
+function derivative_rule(f::SymbolicT, ::Val{N}, args::ROArgsT{VartypeT}, ::Val{I}) where {N, I}
+    T = fntype_callable_type(symtype(f))
+    T === Nothing && return nothing
+    return derivative_rule(SymbolicCallable{T}(f), Val{N}(), args, Val{I}())
+end
+
 # Pre-defined derivatives
 import DiffRules
-for (modu, fun, arity) ∈ DiffRules.diffrules(; filter_modules=(:Base, :SpecialFunctions, :NaNMath))
-    fun in [:*, :+, :abs, :mod, :rem, :max, :min] && continue # special
-    for i ∈ 1:arity
+# DiffRules formulas for these assume real arguments (e.g. using `abs`, `real`, or real
+# branch-cut identities); return `nothing` on non-real arguments so `executediff` handles
+# real-path differentiation or leaves the derivative unevaluated.
+let real_only_diffrules = Set(
+        (
+            (:Base, :abs2, 1), (:Base, :hypot, 2), (:Base, :hypot, 3), (:Base, :atan, 2),
+            (:Base, :asec, 1), (:Base, :acsc, 1), (:Base, :asecd, 1), (:Base, :acscd, 1), (:Base, :acsch, 1),
+            (:SpecialFunctions, :besselix, 2), (:SpecialFunctions, :besseljx, 2), (:SpecialFunctions, :besselyx, 2),
+            (:SpecialFunctions, :airybix, 1), (:SpecialFunctions, :airybiprimex, 1),
+        )
+    )
+    for (modu, fun, arity) in DiffRules.diffrules(; filter_modules = (:Base, :SpecialFunctions, :NaNMath))
+        fun in [:*, :+, :abs, :inv, :mod, :rem, :max, :min] && continue # special
+        for i in 1:arity
+            expr = if arity == 1
+                DiffRules.diffrule(modu, fun, :(args[1]))
+            else
+                DiffRules.diffrule(modu, fun, ntuple(k -> :(args[$k]), arity)...)[i]
+            end
 
-        expr = if arity == 1
-            DiffRules.diffrule(modu, fun, :(args[1]))
-        else
-            DiffRules.diffrule(modu, fun, ntuple(k->:(args[$k]), arity)...)[i]
-        end
-
-        # Using the macro here doesn't work somehow.
-        @eval function derivative_rule(::typeof($modu.$fun), ::Val{$arity}, args::ROArgsT{VartypeT}, ::Val{$i})
-            $SConst($expr)
+            # Using the macro here doesn't work somehow.
+            if (modu, fun, arity) in real_only_diffrules
+                real_check = Expr(:&&, (:(symtype(args[$k]) === Real || symtype(args[$k]) <: Real) for k in 1:arity)...)
+                @eval function derivative_rule(::typeof($modu.$fun), ::Val{$arity}, args::ROArgsT{VartypeT}, ::Val{$i})
+                    $real_check || return nothing
+                    return $SConst($expr)
+                end
+            else
+                @eval function derivative_rule(::typeof($modu.$fun), ::Val{$arity}, args::ROArgsT{VartypeT}, ::Val{$i})
+                    return $SConst($expr)
+                end
+            end
         end
     end
 end
 
 Base.@propagate_inbounds function _derivative_rule_proxy(f, args::NTuple{N, SymbolicT}, ::Val{I}) where {N, I}
-    _derivative_rule_proxy(f, Val{N}(), args, Val{I}())
+    return _derivative_rule_proxy(f, Val{N}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::NTuple{N, SymbolicT}, ::Val{I}) where {N, I}
-    _derivative_rule_proxy(f, Val{N}(), SymbolicUtils.ArgsT{VartypeT}(args), Val{I}())
+    return _derivative_rule_proxy(f, Val{N}(), SymbolicUtils.ArgsT{VartypeT}(args), Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, args::Tuple, ::Val{I}) where {I}
-    _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
+    return _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::Tuple{Vararg{Any, N}}, ::Val{I}) where {N, I}
     args = ntuple(BSImpl.Const{VartypeT} ∘ Base.Fix1(getindex, args), Val{N}())
-    _derivative_rule_proxy(f, Val{N}(), args, Val{I}())
+    return _derivative_rule_proxy(f, Val{N}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, args::ROArgsT{VartypeT}, ::Val{I}) where {I}
-    @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
+    return @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::ROArgsT{VartypeT}, ::Val{I}) where {N, I}
     @boundscheck checkbounds(args, N)
-    derivative_rule(f, Val{N}(), args, Val{I}())
+    return derivative_rule(f, Val{N}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, args::ArgsT{VartypeT}, ::Val{I}) where {I}
-    @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
+    return @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::ArgsT{VartypeT}, ::Val{I}) where {N, I}
     @boundscheck checkbounds(args, N)
-    _derivative_rule_proxy(f, Val{N}(), ROArgsT{VartypeT}(args), Val{I}())
+    return _derivative_rule_proxy(f, Val{N}(), ROArgsT{VartypeT}(args), Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, args::AbstractArray{SymbolicT}, ::Val{I}) where {I}
-    @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
+    return @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::AbstractArray{SymbolicT}, ::Val{I}) where {N, I}
     @boundscheck checkbounds(args, N)
-    _derivative_rule_proxy(f, Val{N}(), ArgsT{VartypeT}(args), Val{I}())
+    return _derivative_rule_proxy(f, Val{N}(), ArgsT{VartypeT}(args), Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, args::AbstractArray, ::Val{I}) where {I}
-    @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
+    return @inbounds _derivative_rule_proxy(f, Val{length(args)}(), args, Val{I}())
 end
 Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::AbstractArray, ::Val{I}) where {N, I}
     @boundscheck checkbounds(args, N)
@@ -189,7 +233,7 @@ Base.@propagate_inbounds function _derivative_rule_proxy(f, ::Val{N}, args::Abst
     for a in args
         push!(_args, BSImpl.Const{VartypeT}(a))
     end
-    _derivative_rule_proxy(f, Val{N}(), _args, Val{I}())
+    return _derivative_rule_proxy(f, Val{N}(), _args, Val{I}())
 end
 
 """
@@ -244,14 +288,19 @@ end
     if I == 1
         SymbolicUtils.mul_worker(VartypeT, view(args, 2:Nargs))
     elseif I == Nargs
-        SymbolicUtils.mul_worker(VartypeT, view(args, 1:(Nargs-1)))
+        SymbolicUtils.mul_worker(VartypeT, view(args, 1:(Nargs - 1)))
     else
-        t1 = SymbolicUtils.mul_worker(VartypeT, view(args, 1:(Nargs-1)))
+        t1 = SymbolicUtils.mul_worker(VartypeT, view(args, 1:(Nargs - 1)))
         t2 = SymbolicUtils.mul_worker(VartypeT, view(args, 2:Nargs))
         t1 * t2
     end
 end
+@register_derivative Base.inv(x) 1 -inv(x)^2
 @register_derivative one(x) 1 COMMON_ZERO
+@register_derivative complex(x, y) 1 COMMON_ONE
+@register_derivative complex(x, y) 2 SConst(im)
+@register_derivative cis(x) 1 im * cis(x)
+@register_derivative cispi(x) 1 im * pi * cispi(x)
 
 """
 $(SIGNATURES)
@@ -274,17 +323,17 @@ Note that the function does not recurse into the operation's arguments, i.e., th
 chain rule is not applied:
 
 ```jldoctest label1
-julia> myop = Symbolics.value(sin(x) * y^2)
-sin(x)*(y^2)
+julia> myop = Symbolics.value(sin(x)^y)
+sin(x)^y
 
-julia> Symbolics.operation(myop) === (*)
+julia> Symbolics.operation(myop) === (^)
 true
 
-julia> Symbolics.derivative_idx(myop, 1)  # wrt. sin(x)
-sin(x)
+julia> Symbolics.derivative_idx(myop, 1)  # wrt. base sin(x)
+(sin(x)^(-1 + y))*y
 
-julia> Symbolics.derivative_idx(myop, 2)  # wrt. y^2
-y^2
+julia> Symbolics.derivative_idx(myop, 2)  # wrt. exponent y
+(sin(x)^y)*log(sin(x))
 ```
 """
 @inline derivative_idx(::Any, ::Any) = COMMON_ZERO

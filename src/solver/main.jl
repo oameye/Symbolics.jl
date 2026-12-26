@@ -1,4 +1,24 @@
-Base.:^(a::Complex{<:Real}, b::Num) = Symbolics.Pow(a, b)
+# The solver builds roots from Nemo factor dictionaries, whose iteration order is
+# hash-dependent, so without an explicit sort the returned root order can change
+# across Julia versions and processes. Numeric roots sort in ascending order with
+# conjugate pairs ordered positive-imaginary-part first (the convention
+# `const_coeff_solve` relies on when assigning constants to cos/sin terms), and
+# symbolic roots sort with the canonical term order.
+function lt_roots(a, b)
+    va, vb = value(a), value(b)
+    if va isa Complex && vb isa Complex
+        return (real(va), -imag(va)) < (real(vb), -imag(vb))
+    elseif va isa Real && vb isa Real
+        return va < vb
+    elseif va isa Number && vb isa Number
+        return va <ₑ vb
+    else
+        va isa Number && return true
+        vb isa Number && return false
+        return a <ₑ b
+    end
+end
+
 """
     symbolic_solve(expr, x; dropmultiplicity=true, warns=true)
 
@@ -79,8 +99,8 @@ x
 
 julia> Symbolics.symbolic_solve(x^7 - 1, x)
 2-element Vector{SymbolicUtils.BasicSymbolicImpl.var"typeof(BasicSymbolicImpl)"{SymReal}}:
- roots_of((1//1) + x + x^2 + x^3 + x^4 + x^5 + x^6, x)
  1
+ roots_of((1//1) + x + x^2 + x^3 + x^4 + x^5 + x^6, x)
 ```
 ### `solve_multivar` (uses Groebner basis and `solve_univar` to find roots)
 !!! note
@@ -187,7 +207,7 @@ function symbolic_solve(expr, x::T; dropmultiplicity = true, warns = true) where
     expr_univar = false
     x_univar = false
 
-    if (T === Num || T === BasicSymbolic{VartypeT} && symtype(x) <: Real)
+    if (T <: SymbolicScalar || T === BasicSymbolic{VartypeT} && symtype(x) <: Number)
         x_univar = true
         check_x(x)
     else
@@ -195,9 +215,14 @@ function symbolic_solve(expr, x::T; dropmultiplicity = true, warns = true) where
             check_x(var)
         end
     end
-    if !(expr isa Vector)
+    if expr isa Equation
+        expr = expr.lhs - expr.rhs
+    end
+    if isarraysymbolic(expr)
+        expr = vec(scalarize(expr))
+    end
+    if !(expr isa AbstractVector)
         expr_univar = true
-        expr = expr isa Equation ? expr.lhs - expr.rhs : expr
         check_expr_validity(expr)
         isequal(expr, 0) && return []
     else
@@ -210,7 +235,7 @@ function symbolic_solve(expr, x::T; dropmultiplicity = true, warns = true) where
                 return nothing
             end
         end
-        expr = Vector{Num}(expr)
+        expr = all(e -> e isa Real, expr) ? Vector{Num}(expr) : Vector{CNum}(expr)
     end
 
     if !expr_univar && x_univar
@@ -220,16 +245,17 @@ function symbolic_solve(expr, x::T; dropmultiplicity = true, warns = true) where
 
     if x_univar
         sols = check_poly_inunivar(expr, x) ?
-               solve_univar(expr, x, dropmultiplicity = dropmultiplicity) :
-               ia_solve(expr, x, warns = warns)
+            solve_univar(expr, x, dropmultiplicity = dropmultiplicity) :
+            ia_solve(expr, x, warns = warns)
         isequal(sols, nothing) && return nothing
         sols = map(postprocess_root, sols)
+        sort!(sols, lt = lt_roots)
         return sols
     elseif expr_univar
         all_vars = get_variables(expr)
         diff_vars = setdiff(wrap.(all_vars), x)
         if length(diff_vars) == 1
-            return solve_interms_ofvar(expr, diff_vars[1], dropmultiplicity=dropmultiplicity, warns=warns)
+            return solve_interms_ofvar(expr, diff_vars[1], dropmultiplicity = dropmultiplicity, warns = warns)
         end
 
         expr = [expr]
@@ -237,6 +263,8 @@ function symbolic_solve(expr, x::T; dropmultiplicity = true, warns = true) where
 
 
     if !x_univar
+        x = all(v -> v isa Real, x) ? vec(collect(Num, x)) : vec(collect(CNum, x))
+        isempty(x) && throw(ArgumentError("Solving a system requires at least one variable."))
         for e in expr
             for var in x
                 if !check_poly_inunivar(e, var)
@@ -246,7 +274,7 @@ function symbolic_solve(expr, x::T; dropmultiplicity = true, warns = true) where
             end
         end
 
-        sols = solve_multivar(expr, x, dropmultiplicity=dropmultiplicity, warns=warns)
+        sols = solve_multivar(expr, x, dropmultiplicity = dropmultiplicity, warns = warns)
         isequal(sols, nothing) && return nothing
         sols = convert(Vector{Any}, sols)
         for i in eachindex(sols)
@@ -290,7 +318,7 @@ function symbolic_solve(expr; x...)
     filt_vars = collect(vars_list)
     vars = isempty(sub_vars) ? filt_vars : setdiff(filt_vars, sub_vars)
     vars = wrap.(vars)
-    @assert all(v isa Num for v in vars) "All variables should be Nums or BasicSymbolics"
+    @assert all(v isa SymbolicScalar for v in vars) "All variables should be Nums, CNums, or BasicSymbolics"
 
     vars = isone(length(vars)) ? vars[1] : vars
     return symbolic_solve(expr, vars; x...)
@@ -321,7 +349,7 @@ implemented in the function `get_roots` and its children.
 # Examples
 
 """
-function solve_univar(expression, x; dropmultiplicity=true, strict=true)
+function solve_univar(expression, x; dropmultiplicity = true, strict = true)
     args = []
     mult_n = 1
     expression = unwrap(expression)
@@ -337,8 +365,8 @@ function solve_univar(expression, x; dropmultiplicity=true, strict=true)
         end
     end
 
-    subs, filtered_expr, assumptions = filter_poly(expression, x, assumptions=true)
-    if !strict && !check_polynomial(filtered_expr, strict=false)
+    subs, filtered_expr, assumptions = filter_poly(expression, x, assumptions = true)
+    if !strict && !check_polynomial(filtered_expr, strict = false)
         return [RootsOf(wrap(expression), wrap(x))]
     end
     coeffs, constant = polynomial_coeffs(filtered_expr, [x])
@@ -363,7 +391,7 @@ function solve_univar(expression, x; dropmultiplicity=true, strict=true)
             end
         end
     elseif !is_unfactored
-        for i in eachindex(factors_subbed) 
+        for i in eachindex(factors_subbed)
             if !any(isequal(x, var) for var in get_variables(factors[i]))
                 continue
             end
@@ -374,7 +402,7 @@ function solve_univar(expression, x; dropmultiplicity=true, strict=true)
 
     for i in reverse(eachindex(arr_roots))
         for j in eachindex(assumptions)
-            if isequal(substitute(assumptions[j], Dict(x=>arr_roots[i])), 0)
+            if isequal(substitute(assumptions[j], Dict(x => arr_roots[i])), 0)
                 deleteat!(arr_roots, i)
             end
         end
@@ -388,5 +416,8 @@ function solve_univar(expression, x; dropmultiplicity=true, strict=true)
 end
 
 function solve_multivar(eqs::Any, vars::Any; dropmultiplicity = true, warns = true)
-    throw("Groebner bases engine is required. Execute `using Groebner` to enable this functionality.")
+    if Base.get_extension(Symbolics, :SymbolicsGroebnerExt) === nothing
+        throw("Groebner bases engine is required. Execute `using Groebner` to enable this functionality.")
+    end
+    throw(ArgumentError("solve_multivar does not support equations of type `$(typeof(eqs))` and variables of type `$(typeof(vars))`."))
 end

@@ -33,9 +33,7 @@ function ssqrt(n)
         return sqrt(n)
     end
 
-    if symtype(n) === Real
-        return term(ssqrt, n)
-    end
+    return term(ssqrt, n)
 end
 
 SymbolicUtils.promote_symtype(::typeof(ssqrt), ::Type{T}) where {T} = T
@@ -49,7 +47,7 @@ function scbrt(n)
     n = unwrap(n)
 
     if n isa Real
-    isnan(n) && return n
+        isnan(n) && return n
         return cbrt(n)
     end
 
@@ -57,9 +55,7 @@ function scbrt(n)
         return (n)^(1 / 3)
     end
 
-    if symtype(n) === Real
-        return term(scbrt, n)
-    end
+    return term(scbrt, n)
 end
 
 SymbolicUtils.promote_symtype(::typeof(scbrt), ::Type{T}) where {T} = T
@@ -90,7 +86,7 @@ SymbolicUtils.promote_shape(::typeof(slog), @nospecialize(sh::SymbolicUtils.Shap
     substitute(@derivative_rule(log(x), I), log => slog)
 end
 
-const RootsOf = (SymbolicUtils.@syms roots_of(poly,var))[1]
+const RootsOf = (SymbolicUtils.@syms roots_of(poly, var))[1]
 
 Base.show(io::IO, f::typeof(ssqrt)) = print(io, "√")
 Base.show(io::IO, r::typeof(scbrt)) = print(io, "∛")
@@ -101,17 +97,16 @@ function check_expr_validity(expr)
     valid_type = false
     st = symtype(expr)
     if type_expr <: Number || type_expr == Num || st <: Real ||
-       type_expr == Complex{Num} || st <: Complex{Real}
+            type_expr == Complex{Num} || st <: Complex
         valid_type = true
     end
     iscall(unwrap(expr)) && @assert !hasderiv(unwrap(expr)) "Differential equations are not currently supported"
-    @assert valid_type "Invalid input" 
-    valid_type && return nothing
-    # @assert isequal(expr, 0) "Invalid input"
+    @assert valid_type "Invalid input of type $type_expr (symtype $st)"
+    return valid_type && return nothing
 end
 function check_x(x)
     iscall(unwrap(x)) && @assert !hasderiv(unwrap(x)) "Differential equations are not currently supported"
-    @assert is_singleton(unwrap(x)) "Expected a variable, got $x"
+    return @assert is_singleton(unwrap(x)) "Expected a variable, got $x"
 end
 
 
@@ -122,6 +117,20 @@ function check_poly_inunivar(poly, var)
 end
 
 # converts everything to BIG
+"""
+    exact_div(x, y)
+
+Exact division that also accepts symbolic operands.
+
+`//` has no method for `BasicSymbolic`, so a parametric coefficient makes the
+closed-form root formulas in `univar.jl` throw a `MethodError`. Dividing two
+symbolic expressions is exact already, since it builds a `Div`, so this routes
+through `/` unless both operands are integers or rationals — where `/` would
+return a float and lose the exactness those formulas rely on.
+"""
+exact_div(x, y) = x / y
+exact_div(x::Union{Integer, Rational}, y::Union{Integer, Rational}) = x // y
+
 function bigify(n)
     n = value(n)
     if n isa Float64 || n isa Irrational
@@ -157,28 +166,26 @@ function bigify(n)
     return n
 end
 
+const _ExactRationalOperand = Union{Integer, Rational, Complex{<:Union{Integer, Rational}}}
+
+function sdiv(x, y)
+    vx, vy = value(x), value(y)
+    if vx isa _ExactRationalOperand && vy isa _ExactRationalOperand
+        return vx // vy
+    end
+    return unwrap(x) / unwrap(y)
+end
+
 function comp_rational(x, y)
     x, y = bigify(unwrap(x)), bigify(unwrap(y))
-    if !(unwrap(x) isa AbstractFloat || x isa Complex) &&
-       !(unwrap(y) isa AbstractFloat || y isa Complex)
-        r = x // y
-        return r
+    if x isa Complex && y isa Real
+        return complex(comp_rational(real(x), y), comp_rational(imag(x), y))
+    elseif x isa AbstractFloat && y isa Union{Integer, Rational}
+        return Rational{BigInt}(x) // y
+    elseif x isa Union{Integer, Rational, BasicSymbolic} && y isa Union{Integer, Rational, BasicSymbolic}
+        return sdiv(x, y)
     end
-
-    x, y = unwrap(x), unwrap(y)
-    r = nothing
-    if x isa ComplexF64
-        real_p = real(x)
-        imag_p = imag(x)
-        r = Rational(real_p) // y
-        if !isequal(imag_p, 0)
-            r += (Rational(imag_p) // y) * im
-        end
-    elseif x isa Float64
-        r = Rational{BigInt}(x) // y
-    end
-
-    return isequal(r, nothing) ? x / y : r
+    return x / y
 end
 
 ### multivar stuff ###

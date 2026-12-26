@@ -52,7 +52,8 @@ function (I::Integral)(x::Union{Rational, AbstractIrrational, AbstractFloat, Int
         return Num(SConst(b - a) * x)
     end
 end
-(I::Integral)(x::Complex) = Complex{Num}(Num(I(unwrap(real(x)))), Num(I(unwrap(imag(x)))))
+(I::Integral)(x::Complex{Num}) = Complex{Num}(I(real(x)), I(imag(x)))
+(I::Integral)(x::Complex) = I(1) * x
 function (I::Integral)(x)
     return Term{VartypeT}(
         I, SArgsT((x,));
@@ -60,11 +61,12 @@ function (I::Integral)(x)
     )
 end
 (I::Integral)(x::Num) = Num(I(unwrap(x)))
+(I::Integral)(x::CNum) = CNum(I(unwrap(x)))
 SymbolicUtils.promote_symtype(::Integral, T::SymbolicUtils.TypeT) = T
 SymbolicUtils.promote_shape(::Integral, @nospecialize(sh::SymbolicUtils.ShapeT)) = sh
 
 function Base.show(io::IO, I::Integral)
-    print(io, "Integral(", I.domain.variables, ", ", I.domain.domain, ")")
+    return print(io, "Integral(", I.domain.variables, ", ", I.domain.domain, ")")
 end
 
 Base.:(==)(I1::Integral, I2::Integral) = convert(Bool, simplify(isequal(I1.domain, I2.domain)))

@@ -11,7 +11,7 @@ function flatten_expr!(x)
             push!(xs, ex)
         end
     end
-    xs
+    return xs
 end
 
 """
@@ -108,19 +108,22 @@ function get_variables!(buffer, e; kw...)
 end
 
 function _get_is_atomic(varlist, prev_atomic)
-    let vars = Set(varlist), prev_atomic = prev_atomic
+    # A `Set` is used as is: copying it on every call is quadratic for callers that search
+    # many expressions against the same large set. Other collections are converted, since
+    # their `in` may differ from a `Set`'s (e.g. `Base.IdSet`).
+    return let vars = varlist isa Set ? varlist : Set(varlist), prev_atomic = prev_atomic
         function _is_atomic(ex)
-            prev_atomic(ex) && ex in vars
+            return prev_atomic(ex) && ex in vars
         end
     end
 end
 
 function get_variables(e, varlist; is_atomic = SymbolicUtils.default_is_atomic, kw...)
-    search_variables(unwrap(e); kw..., is_atomic = _get_is_atomic(varlist, is_atomic))
+    return search_variables(unwrap(e); kw..., is_atomic = _get_is_atomic(varlist, is_atomic))
 end
 
 function get_variables!(buffer, e, varlist; is_atomic = SymbolicUtils.default_is_atomic, kw...)
-    search_variables!(buffer, unwrap(e); kw..., is_atomic = _get_is_atomic(varlist, is_atomic))
+    return search_variables!(buffer, unwrap(e); kw..., is_atomic = _get_is_atomic(varlist, is_atomic))
 end
 
 """
@@ -153,8 +156,8 @@ julia> Symbolics.get_differential_vars(expr; sort = true)
  Differential(x, 1)(u(x, t))
 ```
 """
-function get_differential_vars(e::Num, varlist = nothing; sort::Bool = false)
-    get_differential_vars(unwrap(e), varlist; sort)
+function get_differential_vars(e::SymbolicScalar, varlist = nothing; sort::Bool = false)
+    return get_differential_vars(unwrap(e), varlist; sort)
 end
 function get_differential_vars(e, varlist = nothing; sort::Bool = false)
     vars = Vector{BasicSymbolic}()
@@ -162,44 +165,44 @@ function get_differential_vars(e, varlist = nothing; sort::Bool = false)
     if sort
         sort!(vars; by = string)
     end
-    vars
+    return vars
 end
 
-get_differential_vars!(vars, e::Num, varlist=nothing) = get_differential_vars!(vars, value(e), varlist)
-get_differential_vars!(vars, e, varlist=nothing) = vars
+get_differential_vars!(vars, e::SymbolicScalar, varlist = nothing) = get_differential_vars!(vars, value(e), varlist)
+get_differential_vars!(vars, e, varlist = nothing) = vars
 
-get_differential_vars!(vars, e::Number, varlist=nothing) = vars
+get_differential_vars!(vars, e::Number, varlist = nothing) = vars
 
-function get_differential_vars!(vars, e::BasicSymbolic, varlist=nothing)
+function get_differential_vars!(vars, e::BasicSymbolic, varlist = nothing)
     if is_derivative(e)
         if isnothing(varlist) || any(isequal(e), varlist)
             push!(vars, e)
         end
     end
-    
+
     if iscall(e)
         get_differential_vars!(vars, operation(e), varlist)
         foreach(x -> get_differential_vars!(vars, x, varlist), arguments(e))
     end
-    
+
     unique!(vars)
     return vars
 end
 
-function get_differential_vars!(vars, e::Equation, varlist=nothing)
+function get_differential_vars!(vars, e::Equation, varlist = nothing)
     get_differential_vars!(vars, e.lhs, varlist)
-    get_differential_vars!(vars, e.rhs, varlist)
+    return get_differential_vars!(vars, e.rhs, varlist)
 end
 
 # Sym / Term --> Symbol
-Base.Symbol(x::Num) = Symbol(unwrap(x))
-tosymbol(t::Num; kwargs...) = tosymbol(value(t); kwargs...)
+Base.Symbol(x::SymbolicScalar) = Symbol(unwrap(x))
+tosymbol(t::SymbolicScalar; kwargs...) = tosymbol(value(t); kwargs...)
 
 """
-    diff2term(x) -> BasicSymbolic
+    diff2term(x)
 
-Convert a differential variable to a `Term`. Note that it only takes a `Term`
-not a `Num`.
+Convert a differentiated variable to a named symbolic variable, preserving field
+and index accesses. Scalar and array wrappers are preserved.
 
 ```jldoctest
 julia> using Symbolics
@@ -218,6 +221,9 @@ uˍxt(x, t)
 
 julia> Symbolics.diff2term(Symbolics.value(Dt(z[1])))
 (zˍt(t))[1]
+
+julia> isequal(Symbolics.diff2term(Dt(z[1:1])), Symbolics.diff2term(Dt(z))[1:1])
+true
 ```
 """
 function diff2term(O::SymbolicT)
@@ -235,27 +241,25 @@ function diff2term(O::SymbolicT)
     end
     isempty(opchain) && return O
 
-    # Handle struct field accesses: D(f.x) → diff2term(D(f)).x
+    # Array slices need not have a name, so rename their base variable.
     # References to SymbolicGetproperty / field_name / SymStruct are late-bound (from symstruct.jl).
-    has_gp = false
-    access_ops = Union{Symbol, SU.StableIndex{Int}}[]
+    access_ops = Union{Symbol, SymbolicT}[]
     cur = inner
     while iscall(cur)
         f = operation(cur)
         args = arguments(cur)
         if f isa SymbolicGetproperty
-            has_gp = true
             push!(access_ops, field_name(f))              # Symbol (field name)
             cur = args[1]
         elseif f === getindex
-            push!(access_ops, SU.StableIndex{Int}(cur))  # StableIndex extracted from the full getindex term
+            push!(access_ops, cur)
             cur = args[1]
         else
             break
         end
     end
 
-    if has_gp
+    if !isempty(access_ops)
         # Reconstruct D^n(cur) and apply diff2term to the base variable.
         diff_cur = cur
         for d in Iterators.reverse(opchain)    # opchain is outer→inner; reverse to build inside-out
@@ -267,16 +271,20 @@ function diff2term(O::SymbolicT)
             if op isa Symbol
                 T = symtype(result)
                 result = unwrap(getproperty(SymStruct{T}(result), op))
-            else   # SU.StableIndex{Int}
-                result = result[op]
+            else
+                result = result[unwrap_const.(arguments(op)[2:end])...]
             end
         end
         return result
     end
 
+    if !hasname(inner)
+        throw(ArgumentError("`diff2term` expects the derivative of a variable, got $O; call `expand_derivatives` first"))
+    end
     return rename(inner, diff2term_name(inner, opchain))
 end
 diff2term(O::Num) = Num(diff2term(unwrap(O)))
+diff2term(O::CNum) = CNum(diff2term(unwrap(O)))
 diff2term(O::Arr{T, N}) where {T, N} = Arr{T, N}(diff2term(unwrap(O)))
 
 const DIFF2TERM_SEPARATOR = 'ˍ'
@@ -326,7 +334,7 @@ julia> Symbolics.tosymbol(z; escape=false)
 :z
 ```
 """
-function tosymbol(t; states=nothing, escape=true)
+function tosymbol(t; states = nothing, escape = true)
     if issym(t)
         return nameof(t)
     elseif iscall(t)
@@ -364,9 +372,9 @@ function lower_varname(var::BasicSymbolic, idv, order)
     return diff2term(var)
 end
 
-function var_from_nested_derivative(x,i=0)
+function var_from_nested_derivative(x, i = 0)
     x = unwrap(x)
-    if issym(x)
+    return if issym(x)
         (x, i)
     elseif iscall(x)
         operation(x) isa Differential ?
@@ -396,7 +404,7 @@ julia> Symbolics.degree(x^2)
 2
 ```
 """
-function degree(p, sym=nothing)
+function degree(p, sym = nothing)
     p = value(p)
     sym = value(sym)
     if SymbolicUtils.isconst(p) || p isa Number
@@ -454,7 +462,7 @@ julia> Symbolics.coeff(2*x*y + y, x*y)
 2
 ```
 """
-function coeff(p, sym=nothing)
+function coeff(p, sym = nothing)
     # if `sym` is a product, iteratively compute the coefficient w.r.t. each term in `sym`
     if iscall(value(sym)) && operation(value(sym)) === (*)
         for t in arguments(value(sym))
@@ -463,24 +471,24 @@ function coeff(p, sym=nothing)
         end
         return p
     end
-            
+
     p, sym = value(p), value(sym)
 
     if _isone(sym)
         sym = nothing
     end
 
-    if issym(p) || SymbolicUtils.isconst(p) || isterm(p)
+    return if issym(p) || SymbolicUtils.isconst(p) || isterm(p)
         sym === nothing ? 0 : Int(isequal(p, sym))
     elseif isadd(p)
-        if sym===nothing
+        if sym === nothing
             p.coeff
         else
             sum(coeff(k, sym) * v for (k, v) in p.dict)
         end
     elseif ismul(p)
         args = arguments(p)
-        coeffs = map(a->coeff(a, sym), args)
+        coeffs = map(a -> coeff(a, sym), args)
         if all(_iszero, coeffs)
             return 0
         else
@@ -506,10 +514,10 @@ const DP = DynamicPolynomials
 # extracting underlying polynomial and coefficient type from Polyforms
 underlyingpoly(x::Number) = x
 coefftype(x::Number) = typeof(x)
-coefftype(x::DP.Polynomial) = eltype(MP.coefficients(x))
+coefftype(x::MP.AbstractPolynomial) = eltype(MP.coefficients(x))
 
 as_concrete_polynomial(x::Number) = x
-function as_concrete_polynomial(x::DP.Polynomial)
+function as_concrete_polynomial(x::MP.AbstractPolynomial)
     coeffs = MP.coefficients(x)
     isconcretetype(eltype(coeffs)) && return x
     isempty(coeffs) && return poly_to_coefftype(Int, x)
@@ -517,16 +525,15 @@ function as_concrete_polynomial(x::DP.Polynomial)
     for coeff in coeffs
         T = promote_type(T, typeof(coeff))
     end
-    poly_to_coefftype(T, x)
+    return poly_to_coefftype(T, x)
 end
 
 function as_concrete_polynomial(x::SymbolicUtils.PolyVarT)
-    mv = DP.MonomialVector{SymbolicUtils.PolyVarOrder, SymbolicUtils.MonomialOrder}([x], [Int[1]])
-    return DP.Polynomial(Int[1], mv)
+    return MP.polynomial(Int[1], [MP.monomial(x)])
 end
 
-function poly_to_coefftype(::Type{T}, x::DP.Polynomial) where {T}
-    DP.Polynomial(Vector{T}(MP.coefficients(x)), MP.monomials(x))
+function poly_to_coefftype(::Type{T}, x::MP.AbstractPolynomial) where {T}
+    return MP.polynomial(Vector{T}(MP.coefficients(x)), MP.monomials(x))
 end
 
 #=
@@ -571,7 +578,7 @@ Converts an array of AbstractPolynomialLike`s into an array of
 symbolic expressions mapping variables w.r.t pvar2sym
 =#
 function poly_to_symbol(polys, poly_to_bs)
-    map(Base.Fix1(SymbolicUtils.from_poly, poly_to_bs), polys)
+    return map(Base.Fix1(SymbolicUtils.from_poly, poly_to_bs), polys)
 end
 
 """
@@ -589,10 +596,10 @@ symbolic_to_float((1//2)*√(279//4)) # 4.175823272122517
 ```
 """
 function symbolic_to_float end
-symbolic_to_float(x::Num) = symbolic_to_float(unwrap(x))
+symbolic_to_float(x::SymbolicScalar) = symbolic_to_float(unwrap(x))
 symbolic_to_float(x::Number) = x
 function symbolic_to_float(x::SymbolicUtils.BasicSymbolic)
-    unwrap_const(SymbolicUtils.evaluate(x))
+    return unwrap_const(SymbolicUtils.evaluate(x))
 end
 
 """
@@ -692,7 +699,12 @@ factors(x) = arguments(x, *)
     evaluate(ineq::Inequality, subs)
 
 Evaluate the equation `eq` or inequality `ineq`. `subs` is a dictionary of variable to numerical value substitutions. 
-If both sides of the equation or inequality are numeric, then the result is a boolean. 
+If both sides of the equation or inequality are numeric, then the result is a boolean.
+An array-valued inequality is `true` if it holds for every element.
+                    
+Both inequalities include equality and use `isless` and `isequal` for ordered values.
+Positive and negative zero compare equal for Julia's built-in floating-point types.
+Either inequality returns false when comparable operands include an unordered value such as `NaN`.
 
 # Examples
 ```julia-repl
@@ -718,18 +730,37 @@ function evaluate(eq::Equation, subs)
     return isequal(lhs, rhs)
 end
 
+_unordered_before_promotion(x, other) = false
+
+function _evaluate_leq(a, b)
+    (isunordered(a) || isunordered(b)) && return false
+    # An applicable scalar comparison can require promotion of a wrapped NaN.
+    if _unordered_before_promotion(a, b) || _unordered_before_promotion(b, a)
+        applicable(isless, a, b) && return false
+    end
+    normalize_zero(x) = x
+    normalize_zero(x::Union{Float16, Float32, Float64, BigFloat}) = iszero(x) ? zero(x) : x
+    lhs, rhs = normalize_zero(a), normalize_zero(b)
+    ordered = isless(lhs, rhs) || isequal(lhs, rhs)
+    numeric_nan(x) = x isa Number && isnan(x)
+    return ordered && !numeric_nan(a) && !numeric_nan(b)
+end
+
 function evaluate(ineq::Inequality, subs)
+    if is_array_operand(ineq.lhs) || is_array_operand(ineq.rhs)
+        return all(i -> evaluate(i, subs), scalarize(ineq))
+    end
     lhs = substitute(ineq.lhs, subs)
     rhs = substitute(ineq.rhs, subs)
     if (ineq.relational_op == geq)
         return if SymbolicUtils.isconst(rhs) && SymbolicUtils.isconst(lhs)
-            isless(unwrap_const(rhs), unwrap_const(lhs))::Bool
+            _evaluate_leq(unwrap_const(rhs), unwrap_const(lhs))::Bool
         else
             isless(rhs, lhs)
         end
     elseif (ineq.relational_op == leq)
         return if SymbolicUtils.isconst(lhs) && SymbolicUtils.isconst(rhs)
-            isless(unwrap_const(lhs), unwrap_const(rhs))::Bool
+            _evaluate_leq(unwrap_const(lhs), unwrap_const(rhs))::Bool
         else
             isless(lhs, rhs)
         end
@@ -739,7 +770,7 @@ function evaluate(ineq::Inequality, subs)
 end
 
 function evaluate(x, subs)
-    unwrap_const(substitute(x, subs; fold = Val(true)))
+    return unwrap_const(substitute(x, subs; fold = Val(true)))
 end
 
 vartype_from_args(::BasicSymbolic{T}, args...) where {T} = T
@@ -799,14 +830,14 @@ julia> gather_factor(x^2 + 2x + 1, x)
 """
 function gather_factor(expr, sym)
     expr = expand(unwrap(expr))
-    sym  = unwrap(sym)
+    sym = unwrap(sym)
 
     # power-of-sym => accumulated symbolic coefficient
     powers = Dict{Number, Any}()
 
     function _accum!(pow, contrib)
         prev = get(powers, pow, nothing)
-        powers[pow] = prev === nothing ? contrib : prev + contrib
+        return powers[pow] = prev === nothing ? contrib : prev + contrib
     end
 
     if isadd(expr)
@@ -823,7 +854,7 @@ function gather_factor(expr, sym)
     end
 
     # Reconstruct: Σ coeff_n * sym^n
-    sym_w  = wrap(sym)
+    sym_w = wrap(sym)
     result = nothing
     for (pow, c) in powers
         term_part = if iszero(pow)

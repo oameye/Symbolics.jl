@@ -37,7 +37,7 @@ julia> A isa Symbolics.Arr{<:Any, 2}
 true
 ```
 """
-struct Arr{T,N} <: AbstractArray{T, N}
+struct Arr{T, N} <: AbstractArray{T, N}
     value::BasicSymbolic{VartypeT}
 
     function Arr{T, N}(ex) where {T, N}
@@ -47,7 +47,7 @@ struct Arr{T,N} <: AbstractArray{T, N}
             @assert !(T <: BasicSymbolic)
             @assert symtype(ex) <: AbstractArray{T, N}
         end
-        new{T, N}(Const{VartypeT}(ex))
+        return new{T, N}(Const{VartypeT}(ex))
     end
 end
 
@@ -67,7 +67,7 @@ Base.isequal(a::BasicSymbolic, b::Arr) = isequal(b, a)
 function Arr(x)
     A = symtype(x)
     @assert A <: AbstractArray
-    Arr{maybewrap(eltype(A)), ndims(A)}(x)
+    return Arr{maybewrap(eltype(A)), ndims(A)}(x)
 end
 
 SymbolicUtils.unwrap(x::Arr) = x.value
@@ -78,7 +78,7 @@ SymbolicUtils.hasmetadata(x::Arr, t) = SymbolicUtils.hasmetadata(unwrap(x), t)
 SymbolicUtils.infer_vartype(::Type{Arr{T, N}}) where {T, N} = VartypeT
 
 function (s::SymbolicUtils.Substituter)(x::Arr{T, N}) where {T, N}
-    Arr{T, N}(s(unwrap(x)))
+    return wrap(s(unwrap(x)))
 end
 
 maybewrap(T) = has_symwrapper(T) ? wrapper_type(T) : T
@@ -101,7 +101,7 @@ function Base.show(io::IO, arr::Arr)
     else
         print(io, join(string.(axes(arr)), ","))
     end
-    print(io, "]")
+    return print(io, "]")
 end
 Base.show(io::IO, ::MIME"text/plain", arr::Arr) = show(io, arr)
 
@@ -113,28 +113,28 @@ Base.axes(A::Arr) = axes(unwrap(A))
 Base.eachindex(A::Arr) = eachindex(unwrap(A))
 
 function SymbolicUtils.search_variables!(buffer, expr::Arr; kw...)
-    SymbolicUtils.search_variables!(buffer, unwrap(expr); kw...)
+    return SymbolicUtils.search_variables!(buffer, unwrap(expr); kw...)
 end
 
 # cannot use `@wrapped` since it will define `\(::BasicSymbolic, ::BasicSymbolic)`
 # and because `\(::Arr, ::BasicSymbolic)` will be ambiguous.
 for (T1, T2) in [
-    (Arr{<:Any, 2}, Arr{<:Any, 1}),
-    (Arr{<:Any, 2}, Arr{<:Any, 2}),
-    (AbstractArray{<:Any, 2}, Arr{<:Any, 1}),
-    (AbstractArray{<:Any, 2}, Arr{<:Any, 2}),
-    (Arr{<:Any, 2}, AbstractArray{<:Any, 1}),
-    (Arr{<:Any, 2}, AbstractArray{<:Any, 2}),
-    (Arr{<:Any, 2}, BasicSymbolic{SymReal}),
-    (Arr{<:Any, 2}, BasicSymbolic{SafeReal}),
-    (Arr{<:Any, 2}, BasicSymbolic{TreeReal}),
-    (BasicSymbolic{SymReal}, Arr{<:Any, 1}),
-    (BasicSymbolic{SafeReal}, Arr{<:Any, 1}),
-    (BasicSymbolic{TreeReal}, Arr{<:Any, 1}),
-    (BasicSymbolic{SymReal}, Arr{<:Any, 2}),
-    (BasicSymbolic{SafeReal}, Arr{<:Any, 2}),
-    (BasicSymbolic{TreeReal}, Arr{<:Any, 2}),
-]
+        (Arr{<:Any, 2}, Arr{<:Any, 1}),
+        (Arr{<:Any, 2}, Arr{<:Any, 2}),
+        (AbstractArray{<:Any, 2}, Arr{<:Any, 1}),
+        (AbstractArray{<:Any, 2}, Arr{<:Any, 2}),
+        (Arr{<:Any, 2}, AbstractArray{<:Any, 1}),
+        (Arr{<:Any, 2}, AbstractArray{<:Any, 2}),
+        (Arr{<:Any, 2}, BasicSymbolic{SymReal}),
+        (Arr{<:Any, 2}, BasicSymbolic{SafeReal}),
+        (Arr{<:Any, 2}, BasicSymbolic{TreeReal}),
+        (BasicSymbolic{SymReal}, Arr{<:Any, 1}),
+        (BasicSymbolic{SafeReal}, Arr{<:Any, 1}),
+        (BasicSymbolic{TreeReal}, Arr{<:Any, 1}),
+        (BasicSymbolic{SymReal}, Arr{<:Any, 2}),
+        (BasicSymbolic{SafeReal}, Arr{<:Any, 2}),
+        (BasicSymbolic{TreeReal}, Arr{<:Any, 2}),
+    ]
     @eval function Base.:(\)(A::$T1, b::$T2)
         return wrap(unwrap(A) \ unwrap(b))
     end
@@ -162,6 +162,23 @@ for T in (
         ), N in (1, 2)
     @eval Base.:(\)(A::$T, b::Arr{<:Any, $N}) = wrap(unwrap(A) \ unwrap(b))
 end
+if isdefined(LinearAlgebra, :UpperHessenberg)
+    for N in (1, 2)
+        @eval function Base.:(\)(
+                A::Union{
+                    LinearAlgebra.UpperHessenberg,
+                    LinearAlgebra.Adjoint{T, S} where {
+                        T, S <: (LinearAlgebra.UpperHessenberg{T, S2} where {S2 <: AbstractMatrix{T}}),
+                    },
+                    LinearAlgebra.Transpose{T, S} where {
+                        T, S <: (LinearAlgebra.UpperHessenberg{T, S2} where {S2 <: AbstractMatrix{T}}),
+                    },
+                }, b::Arr{<:Any, $N}
+            )
+            return wrap(unwrap(A) \ unwrap(b))
+        end
+    end
+end
 function Base.:(\)(
         A::LinearAlgebra.Diagonal{T, StaticArraysCore.SVector{N, T}}, b::Arr{<:Any, 1}
     ) where {T, N}
@@ -174,43 +191,64 @@ function Base.:(\)(
     return wrap(unwrap(A) \ unwrap(b))
 end
 
-Base.ifelse(x::Num, y::Arr{T, N}, z) where {T, N} = Arr{T, N}(ifelse(unwrap(x), unwrap(y), unwrap(z)))
-Base.ifelse(x::Num, y, z::Arr{T, N}) where {T, N} = Arr{T, N}(ifelse(unwrap(x), unwrap(y), unwrap(z)))
+Base.ifelse(x::Num, y::Arr{T, N}, z) where {T, N} = wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))
+Base.ifelse(x::Num, y, z::Arr{T, N}) where {T, N} = wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))
 function Base.ifelse(x::Num, y::Arr, z::Arr)
     size(y) == size(z) || error("Both branches of `ifelse` must have the same shape.")
     return Arr(ifelse(unwrap(x), unwrap(y), unwrap(z)))
 end
-Base.ifelse(x::Num, y::Arr{T, N}, z::Num) where {T, N} = Arr{T, N}(ifelse(unwrap(x), unwrap(y), unwrap(z)))
-Base.ifelse(x::Num, y::Num, z::Arr{T, N}) where {T, N} = Arr{T, N}(ifelse(unwrap(x), unwrap(y), unwrap(z)))
+Base.ifelse(x::Num, y::Arr{T, N}, z::Num) where {T, N} =
+    T <: SymbolicScalar ? Arr{T, N}(ifelse(unwrap(x), unwrap(y), unwrap(z))) : wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))
+Base.ifelse(x::Num, y::Num, z::Arr{T, N}) where {T, N} =
+    T <: SymbolicScalar ? Arr{T, N}(ifelse(unwrap(x), unwrap(y), unwrap(z))) : wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))
+Base.ifelse(x::Num, y::Arr{T, N}, z::CNum) where {T, N} =
+    T <: SymbolicScalar ? Arr{CNum, N}(ifelse(unwrap(x), unwrap(y), unwrap(z))) : wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))
+Base.ifelse(x::Num, y::CNum, z::Arr{T, N}) where {T, N} =
+    T <: SymbolicScalar ? Arr{CNum, N}(ifelse(unwrap(x), unwrap(y), unwrap(z))) : wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))
 
 Base.exp(A::Arr{T, 2}) where {T} = Arr{T, 2}(exp(unwrap(A)))
 Base.:^(A::Arr{<:Any, 2}, x::Num) = wrap(unwrap(A)^unwrap(x))
+Base.:^(A::Arr{<:Any, 2}, x::CNum) = wrap(unwrap(A)^unwrap(x))
 # `Arr` has no `similar`; Base generics that `copy` an intermediate (e.g. `/`) need this.
 Base.copy(x::Arr) = wrap(copy(unwrap(x)))
 Base.inv(A::Arr{T, 2}) where {T} = Arr{T, 2}(inv(unwrap(A)))
 LinearAlgebra.det(A::Arr{T, 2}) where {T} = T(det(unwrap(A)))
-LinearAlgebra.adjoint(A::Arr{T, 2}) where {T} = Arr{T, 2}(adjoint(unwrap(A)))
-LinearAlgebra.adjoint(A::Arr{T, 1}) where {T} = Arr{T, 2}(adjoint(unwrap(A)))
+Base.adjoint(A::Arr{T, 2}) where {T} = Arr{T, 2}(adjoint(unwrap(A)))
+Base.adjoint(A::Arr{T, 1}) where {T} = Arr{T, 2}(adjoint(unwrap(A)))
 function LinearAlgebra.norm(A::Arr{T}) where {T}
-    if is_wrapper_type(T)
+    return if T <: SymbolicScalar
+        Num(norm(unwrap(A)), Val(false))
+    elseif is_wrapper_type(T)
         T(norm(unwrap(A)))
     else
         norm(unwrap(A))
     end
 end
 function LinearAlgebra.norm(A::Arr{T}, p::Num) where {T}
-    if is_wrapper_type(T)
+    return if T <: SymbolicScalar
+        Num(norm(unwrap(A), unwrap(p)), Val(false))
+    elseif is_wrapper_type(T)
         T(norm(unwrap(A), unwrap(p)))
     else
         norm(unwrap(A), unwrap(p))
     end
 end
 function LinearAlgebra.norm(A::Arr{T}, p::Real) where {T}
-    if is_wrapper_type(T)
+    return if T <: SymbolicScalar
+        Num(norm(unwrap(A), unwrap(p)), Val(false))
+    elseif is_wrapper_type(T)
         T(norm(unwrap(A), unwrap(p)))
     else
         norm(unwrap(A), unwrap(p))
     end
+end
+
+# A scalarized vector is an ordinary `AbstractVector{<:SymbolicScalar}`, not an `Arr`, so it
+# missed the methods above and fell into the generic implementation, which expands
+# to `sqrt(sum(abs2, v))`. That is a different expression: the `norm` atom is gone,
+# which matters to anything analysing the result rather than evaluating it.
+function LinearAlgebra.norm(v::AbstractVector{<:SymbolicScalar}, p::Real = 2)
+    return Num(Symbolics.term(norm, map(unwrap, v), p; type = Real), Val(false))
 end
 
 function SymbolicUtils.scalarize(x::Arr{T, N}, ::Val{toplevel}) where {toplevel, T, N}
@@ -231,7 +269,7 @@ isarraysymbolic(x::BasicSymbolic) = symtype(x) <: AbstractArray
 Base.convert(::Type{<:Array{<:Any, N}}, arr::Arr{<:Any, N}) where {N} = scalarize(arr)
 
 function SymbolicUtils.Code.toexpr(x::Arr, st)
-    toexpr(unwrap(x), st)
+    return toexpr(unwrap(x), st)
 end
 
 """
@@ -240,7 +278,7 @@ end
 Utility to represent `dst .= src` as a function call.
 """
 function broadcast_assign!(dst, src)
-    dst .= src
+    return dst .= src
 end
 
 function inplace_expr(x, out_array, intermediates = nothing)
@@ -263,7 +301,7 @@ function inplace_expr(x::AbstractArray, out, intermediates = nothing)
 end
 
 function inplace_builtin(term, outsym)
-    isarr(n) = x->symtype(x) <: AbstractArray{<:Any, n}
+    isarr(n) = x -> symtype(x) <: AbstractArray{<:Any, n}
     if iscall(term) && operation(term) == (*) && length(arguments(term)) == 2
         A, B = arguments(term)
         isarr(2)(A) && (isarr(1)(B) || isarr(2)(B)) && return term(mul!, outsym, A, B)
@@ -272,7 +310,7 @@ function inplace_builtin(term, outsym)
 end
 
 hasnode(r::Function, y::Arr) = _hasnode(r, y)
-hasnode(r::Union{Num, Arr}, y::Arr) = SymbolicUtils.query(isequal(unwrap(r)), unwrap(y))
+hasnode(r::Union{SymbolicScalar, Arr}, y::Arr) = SymbolicUtils.query(isequal(unwrap(r)), unwrap(y))
 hasnode(r::Arr, y::BasicSymbolic) = SymbolicUtils.query(isequal(unwrap(r)), unwrap(y))
 
 #=

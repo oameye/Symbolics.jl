@@ -1,19 +1,20 @@
 using SymbolicUtils: FnType, Sym
 using TermInterface: metadata
-using Setfield
+using Accessors
 
-const IndexMap = Dict{Char,Char}(
-            '-' => '₋',
-            '0' => '₀',
-            '1' => '₁',
-            '2' => '₂',
-            '3' => '₃',
-            '4' => '₄',
-            '5' => '₅',
-            '6' => '₆',
-            '7' => '₇',
-            '8' => '₈',
-            '9' => '₉')
+const IndexMap = Dict{Char, Char}(
+    '-' => '₋',
+    '0' => '₀',
+    '1' => '₁',
+    '2' => '₂',
+    '3' => '₃',
+    '4' => '₄',
+    '5' => '₅',
+    '6' => '₆',
+    '7' => '₇',
+    '8' => '₈',
+    '9' => '₉'
+)
 
 abstract type AbstractVariableMetadata end
 """
@@ -29,21 +30,34 @@ Symbolic metadata key for storing the macro used to create a symbolic variable.
 """
 struct VariableSource <: AbstractVariableMetadata end
 
+function _default_is_array_shaped(val)
+    u = unwrap(val)
+    if u isa AbstractArray
+        return ndims(u) > 0
+    elseif u isa SymbolicUtils.BasicSymbolic
+        ush = shape(u)
+        return !(ush isa SymbolicUtils.Unknown) && !isempty(ush)
+    end
+    return false
+end
+
 function setdefaultval(x, val)
     val === nothing && return x
     sh = shape(x)
     if sh isa SymbolicUtils.Unknown
-        @assert sh.ndims == -1 || ndims(val) == sh.ndims """
-        Variable $x must have default of matching `ndims`. Got $val with `ndims` \
-        $(ndims(val)).
-        """
-    else
-        @assert val === missing || isempty(sh) || symtype(x) <: FnType || size(x) == size(val) """
-        Variable $x must have default of matching size. Got $val with size \
-        $(size(val)).
-        """
+        if !(sh.ndims == -1 || ndims(val) == sh.ndims)
+            throw(ArgumentError("Variable $x must have default of matching `ndims`. Got $val with `ndims` $(ndims(val))."))
+        end
+    elseif val !== missing && !(symtype(x) <: FnType)
+        if isempty(sh)
+            if _default_is_array_shaped(val)
+                throw(ArgumentError("Variable $x must have default of matching size. Got $val with size $(size(val))."))
+            end
+        elseif size(x) != size(val)
+            throw(ArgumentError("Variable $x must have default of matching size. Got $val with size $(size(val))."))
+        end
     end
-    setmetadata(x, VariableDefaultValue, val)
+    return setmetadata(x, VariableDefaultValue, val)
 end
 
 """
@@ -66,7 +80,7 @@ julia> Symbolics.map_subscripts(-12)
 """
 function map_subscripts(indices)
     str = string(indices)
-    join(IndexMap[c] for c in str)
+    return join(IndexMap[c] for c in str)
 end
 
 
@@ -84,8 +98,8 @@ custom postprocessing to them, returning the created variables. This function re
 
 See also: [`_parse_vars`](@ref).
 """
-function parse_vars(macroname, type, x, transform = identity)
-    esc(_parse_vars(macroname, type, x, transform))
+function parse_vars(macroname, type, x, transform = identity; mod = nothing)
+    return esc(_parse_vars(macroname, type, x, transform; mod))
 end
 
 """
@@ -97,7 +111,7 @@ passed through `esc` before returning from the macro. `parse_vars` does this aut
 This function also guarantees that the last expression in the returned `Expr(:block)` is an
 `Expr(:vect)` of the identifiers for the created variables.
 """
-function _parse_vars(macroname, type, x, transform = identity)
+function _parse_vars(macroname, type, x, transform = identity; mod = nothing)
     ex = Expr(:block)
     var_names = Expr(:vect)
     # if parsing things in the form of
@@ -138,8 +152,7 @@ function _parse_vars(macroname, type, x, transform = identity)
             cursor += 1
         end
         sym = _add_metadata(parse_result, sym, default, macroname, options)
-        sym = handle_maybe_callandwrap!(parse_result, sym)
-        sym = Expr(:call, transform, Expr(:call, wrap, sym))
+        sym = Expr(:call, transform, wrap_call_fastpath(mod, parse_result, sym))
 
         if parse_result[:isruntime]
             varname = gensym(Symbol(parse_result[:name]))
@@ -151,6 +164,23 @@ function _parse_vars(macroname, type, x, transform = identity)
     end
     push!(ex.args, var_names)
     return ex
+end
+
+function wrap_call_fastpath(mod, parse_result, sym)
+    mod === nothing && return Expr(:call, wrap, sym)
+    type = parse_result[:type]
+    wrappable = try
+        Core.eval(mod, :($has_symwrapper($type)))::Bool
+    catch
+        return Expr(:call, wrap, sym)
+    end
+    wrappable || return Expr(:call, wrap, sym)
+    wrapperT = try
+        Core.eval(mod, :($wrapper_type($type)))
+    catch
+        return Expr(:call, wrap, sym)
+    end
+    return Expr(:call, wrapperT, sym)
 end
 
 function handle_nonconcrete_symtype!(parse_result)
@@ -184,11 +214,13 @@ end
 function parse_result_is_dependent_variable(parse_result)
     # This means it is a function call
     return haskey(parse_result, :args) &&
-    # This checks `fnT` in `FnType{argsT, retT, fnT}`
+        # This checks `fnT` in `FnType{argsT, retT, fnT}`
         parse_result[:type].args[4] === Nothing &&
-    # This ensures all arguments have defined names
-        all(n -> n !== nothing && n != :..,
-            (get(arg, :name, nothing) for arg in parse_result[:args]))
+        # This ensures all arguments have defined names
+        all(
+        n -> n !== nothing && n != :..,
+        (get(arg, :name, nothing) for arg in parse_result[:args])
+    )
 end
 
 function handle_maybe_dependent_variable!(parse_result, sym, type)
@@ -338,12 +370,12 @@ julia> length(@variables t \$a \$b(t) \$c(t)[1:3])
 ```
 """
 macro variables(xs...)
-    parse_vars(:variables, Real, xs)
+    return parse_vars(:variables, Real, xs; mod = __module__)
 end
 
 const _fail = Dict()
 
-getsource(x, val=_fail) = getmetadata(unwrap(x), VariableSource, val)
+getsource(x, val = _fail) = getmetadata(unwrap(x), VariableSource, val)
 
 SymbolicIndexingInterface.symbolic_type(::Type{Symbolics.Num}) = ScalarSymbolic()
 SymbolicIndexingInterface.symbolic_type(::Type{Complex{Symbolics.Num}}) = ScalarSymbolic()
@@ -351,9 +383,9 @@ SymbolicIndexingInterface.symbolic_type(::Type{Symbolics.Arr{T, N}}) where {T, N
 SymbolicIndexingInterface.symbolic_type(::Type{Symbolics.Arr{T}}) where {T} = ArraySymbolic()
 SymbolicIndexingInterface.symbolic_type(::Type{Symbolics.Arr}) = ArraySymbolic()
 
-SymbolicIndexingInterface.hasname(x::Union{Num,Arr,Complex{Num}}) = hasname(unwrap(x))
+SymbolicIndexingInterface.hasname(x::Union{Num, Arr, Complex{Num}}) = hasname(unwrap(x))
 function SymbolicIndexingInterface.getname(x::Union{Num, Arr, Complex{Num}})
-    SymbolicIndexingInterface.getname(unwrap(x))
+    return SymbolicIndexingInterface.getname(unwrap(x))
 end
 
 function SymbolicIndexingInterface.symbolic_evaluate(ex::Union{Num, Arr, BasicSymbolic, Equation, Inequality}, d::Dict; kwargs...)
@@ -363,19 +395,29 @@ end
 
 for T in [LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular]
     @eval function _recursive_unwrap(val::$T, ::Val{eval} = Val(false)) where {eval}
-        $T(_recursive_unwrap(collect(val), Val{eval}()))
+        return $T(_recursive_unwrap(collect(val), Val{eval}()))
+    end
+end
+
+for T in [LinearAlgebra.Symmetric, LinearAlgebra.Hermitian, LinearAlgebra.Diagonal]
+    @eval function _recursive_unwrap(val::$T, ::Val{eval} = Val(false)) where {eval}
+        return _recursive_unwrap(collect(val), Val{eval}())
     end
 end
 
 function _recursive_unwrap(val, ::Val{eval} = Val(false)) where {eval}
     if symbolic_type(val) == NotSymbolic() && val isa Union{AbstractArray, Tuple}
-        if parent(val) !== val
-            return Setfield.@set val.parent = _recursive_unwrap(parent(val), Val{eval}())
+        if val isa AbstractArray && parent(val) !== val && hasfield(typeof(val), :parent)
+            return Accessors.@set val.parent = _recursive_unwrap(parent(val), Val{eval}())
         end
         return _recursive_unwrap.(val, Val{eval}())
     else
         return eval ? value(val) : unwrap(val)
     end
+end
+
+function _recursive_unwrap(val::NamedTuple, ::Val{eval} = Val(false)) where {eval}
+    return map(v -> _recursive_unwrap(v, Val{eval}()), val)
 end
 
 function _recursive_unwrap(val::StaticArraysCore.SizedVector, ::Val{eval} = Val(false)) where {eval}
@@ -390,7 +432,7 @@ function _recursive_unwrap(val::AbstractSparseArray, ::Val{eval} = Val(false)) w
     else
         (Is, Js, Vs) = findnz(val)
         Vs = _recursive_unwrap.(Vs, Val{eval}())
-        return sparse(Is, Js, Vs, size(val)...) 
+        return sparse(Is, Js, Vs, size(val)...)
     end
 end
 
@@ -399,11 +441,11 @@ struct FPSubFilterer{O, F}
 end
 
 function FPSubFilterer{O}(; fallback_filterer = SymbolicUtils.default_substitute_filter) where {O}
-    FPSubFilterer{O, typeof(fallback_filterer)}(fallback_filterer)
+    return FPSubFilterer{O, typeof(fallback_filterer)}(fallback_filterer)
 end
 
 function (filt::FPSubFilterer{O})(ex::BasicSymbolic{T}) where {T, O}
-    @match ex begin
+    return @match ex begin
         BSImpl.Term(; f) && if f isa Operator end => !(f isa O)
         _ => filt.fallback_filterer(ex)
     end
@@ -446,8 +488,9 @@ Construct a `FixpointSubstituter`, specifying whether it constant-folds via `Fol
 iteration limit.
 """
 function FixpointSubstituter{Fold}(
-    rules, filterer = SU.default_substitute_filter, op::Type{Op} = Nothing; maxiters = 1000,
-    warn_maxiters::Bool = true) where {Fold, Op}
+        rules, filterer = SU.default_substitute_filter, op::Type{Op} = Nothing; maxiters = 1000,
+        warn_maxiters::Bool = true
+    ) where {Fold, Op}
     fpfilterer = FPSubFilterer{Op}(; fallback_filterer = filterer)
     return FixpointSubstituter(SU.Substituter{Fold}(rules, fpfilterer); maxiters, warn_maxiters)
 end
@@ -523,10 +566,12 @@ See also: [`FixpointSubstituter`](@ref).
 """
 function fixpoint_sub(x, dict, ::Type{OP} = Nothing; maxiters = 1000, warn_maxiters::Bool = true, filterer = SymbolicUtils.default_substitute_filter, fold::Val{FOLD} = Val{false}(), kw...) where {OP, FOLD}
     if get(kw, :operator, nothing) !== nothing
-        Base.depwarn("""
-        The `operator` keyword to `fixpoint_sub` is deprecated. Please pass it as the \
-        third positional argument instead.
-        """, :fixpoint_sub_op_kwarg)
+        Base.depwarn(
+            """
+            The `operator` keyword to `fixpoint_sub` is deprecated. Please pass it as the \
+            third positional argument instead.
+            """, :fixpoint_sub_op_kwarg
+        )
         return fixpoint_sub(x, dict, kw[:operator]; maxiters, warn_maxiters, filterer, fold)
     end
     subber = FixpointSubstituter{FOLD}(dict, filterer, OP; maxiters, warn_maxiters)
@@ -536,13 +581,13 @@ end
 function is_array_of_symbolics(x)
     symbolic_type(x) == ArraySymbolic() && return true
     symbolic_type(x) == ScalarSymbolic() && return false
-    x isa AbstractArray &&
+    return x isa AbstractArray &&
         any(y -> symbolic_type(y) != NotSymbolic() || is_array_of_symbolics(y), x)
 end
 
 function getmetadata_maybe_indexed(x::SymbolicT, key::DataType, default)
     hasmetadata(x, key) && return getmetadata(x, key, default)
-    @match x begin
+    return @match x begin
         BSImpl.Term(; f, args) && if f === getindex end => begin
             hasmetadata(args[1], key) || return default
             idxs = unwrap_const.(@view args[2:end])
@@ -552,7 +597,7 @@ function getmetadata_maybe_indexed(x::SymbolicT, key::DataType, default)
     end
 end
 
-function getdefaultval(x, val=_fail)
+function getdefaultval(x, val = _fail)
     x = unwrap(x)
     val = getmetadata(x, VariableDefaultValue, val)
     if val !== _fail
@@ -588,15 +633,18 @@ julia> Symbolics.variables(:x, 1:3, 3:6)
  x₃ˏ₃  x₃ˏ₄  x₃ˏ₅  x₃ˏ₆
 ```
 """
-function variables(name, indices...; T=Real)
-    [variable(name, ij...; T=T) for ij in Iterators.product(indices...)]
+function variables(name, indices...; T = Real)
+    return [variable(name, ij...; T = T) for ij in Iterators.product(indices...)]
 end
 
 """
     variable(name::Symbol, idx::Integer...; T=Real)
 
 Create a variable with the given name along with subscripted indices with the
-`symtype=T`. When `T=FnType`, it creates a symbolic function.
+`symtype=T`. When `T` is a fully parameterized `FnType` such as
+`FnType{Tuple, Real, Nothing}`, it creates a symbolic function. Incomplete
+forms (`FnType`, `FnType{Tuple, Real}`, ...) throw an `ArgumentError` asking
+for the fully parameterized type.
 
 ```jldoctest
 julia> Symbolics.variable(:x, 4, 2, 0)
@@ -608,10 +656,13 @@ x₄ˏ₂ˏ₀⋆
 
 Also see `variables`.
 """
-function variable(name, idx...; T=Real)
+function variable(name, idx...; T = Real)
     name_ij = Symbol(name, join(map_subscripts.(idx), "ˏ"))
+    if T isa UnionAll && T <: FnType
+        throw(ArgumentError("Symbolics.variable(:f; T = FnType) needs a fully parameterized FnType, e.g. FnType{Tuple, Real, Nothing} (what @variables f(..) uses)"))
+    end
     v = Sym{VartypeT}(name_ij; type = T)
-    wrap(setmetadata(v, VariableSource, (:variables, name_ij)))
+    return wrap(setmetadata(v, VariableSource, (:variables, name_ij)))
 end
 
 ##### Renaming #####
@@ -635,17 +686,17 @@ function renamed_metadata(metadata::Union{Nothing, SymbolicUtils.MetadataT}, nam
                 v = v::NTuple{2, Symbol}
                 v = (v[1], name)
             end
-            newmeta = Base.ImmutableDict{DataType, Any}(newmeta, k, v)
+            newmeta = Base.ImmutableDict(newmeta, k => v)
         end
         return newmeta
     end
     error()
 end
 
-rename(x::Union{Num, Arr}, name) = wrap(rename(unwrap(x), name))
+rename(x::Union{Num, CNum, Arr}, name) = wrap(rename(unwrap(x), name))
 
 function rename(x::BasicSymbolic{T}, newname::Symbol) where {T}
-    @match x begin
+    return @match x begin
         BSImpl.Sym(; name, type, shape, metadata) => begin
             metadata = renamed_metadata(metadata, newname)
             return BSImpl.Sym{T}(newname; type, shape, metadata)
@@ -675,7 +726,7 @@ rettype_from_fntype(::Type{T}) where {A, R, T <: SymbolicUtils.FnType{A, R}} = R
 function CallAndWrap(f::BasicSymbolic{VartypeT})
     @assert symtype(f) <: SymbolicUtils.FnType
     R = rettype_from_fntype(symtype(f))
-    if hasmethod(wrapper_type, Tuple{Type{R}})
+    return if hasmethod(wrapper_type, Tuple{Type{R}})
         CallAndWrap{wrapper_type(R)}(f)
     else
         f
@@ -683,21 +734,21 @@ function CallAndWrap(f::BasicSymbolic{VartypeT})
 end
 
 function (caw::CallAndWrap{T})(args...) where {T}
-    T(caw.f(args...))
+    return T(caw.f(args...))
 end
 
 SymbolicIndexingInterface.symbolic_type(::Type{CallAndWrap{T}}) where {T} = ScalarSymbolic()
 SymbolicIndexingInterface.symbolic_type(::Type{CallAndWrap}) = ScalarSymbolic()
 
-Base.isequal(a::CallAndWrap, b::CallAndWrap) = isequal(a.f,  b.f)
-Base.isequal(a::BasicSymbolic{VartypeT}, b::CallAndWrap) = isequal(a,  b.f)
-Base.isequal(a::CallAndWrap, b::BasicSymbolic{VartypeT}) = isequal(a.f,  b)
+Base.isequal(a::CallAndWrap, b::CallAndWrap) = isequal(a.f, b.f)
+Base.isequal(a::BasicSymbolic{VartypeT}, b::CallAndWrap) = isequal(a, b.f)
+Base.isequal(a::CallAndWrap, b::BasicSymbolic{VartypeT}) = isequal(a.f, b)
 Base.hash(x::CallAndWrap, h::UInt) = hash(x.f, h)
 
 function Base.show(io::IO, caw::CallAndWrap)
     warn_load_latexify()
     show(io, caw.f)
-    print(io, "⋆")
+    return print(io, "⋆")
 end
 
 has_symwrapper(::Type{T}) where {A, R, T <: SymbolicUtils.FnType{A, R}} = has_symwrapper(R)
