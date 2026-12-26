@@ -38,6 +38,9 @@ Symbolics.gradient
 Symbolics.hessian
 Symbolics.sparsehessian
 Symbolics.sparsehessian_vals
+Symbolics.wirtinger_derivative
+Symbolics.wirtinger_gradient
+Symbolics.wirtinger_jacobian
 Symbolics.get_differential_vars
 Symbolics.substitute_in_deriv
 Symbolics.substitute_in_deriv_and_depvar
