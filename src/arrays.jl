@@ -116,6 +116,10 @@ function SymbolicUtils.search_variables!(buffer, expr::Arr; kw...)
     return SymbolicUtils.search_variables!(buffer, unwrap(expr); kw...)
 end
 
+_unwrap_divarg(x::Arr) = unwrap(x)
+_unwrap_divarg(x::AbstractArray{<:SymbolicScalar}) = SConst(x)
+_unwrap_divarg(x) = unwrap(x)
+
 # cannot use `@wrapped` since it will define `\(::BasicSymbolic, ::BasicSymbolic)`
 # and because `\(::Arr, ::BasicSymbolic)` will be ambiguous.
 for (T1, T2) in [
@@ -136,7 +140,7 @@ for (T1, T2) in [
         (BasicSymbolic{TreeReal}, Arr{<:Any, 2}),
     ]
     @eval function Base.:(\)(A::$T1, b::$T2)
-        return wrap(unwrap(A) \ unwrap(b))
+        return wrap(_unwrap_divarg(A) \ _unwrap_divarg(b))
     end
 end
 
@@ -160,7 +164,7 @@ for T in (
             LinearAlgebra.Adjoint{<:Any, <:SparseArrays.AbstractSparseMatrixCSC},
             LinearAlgebra.Transpose{<:Any, <:SparseArrays.AbstractSparseMatrixCSC},
         ), N in (1, 2)
-    @eval Base.:(\)(A::$T, b::Arr{<:Any, $N}) = wrap(unwrap(A) \ unwrap(b))
+    @eval Base.:(\)(A::$T, b::Arr{<:Any, $N}) = wrap(_unwrap_divarg(A) \ _unwrap_divarg(b))
 end
 if isdefined(LinearAlgebra, :UpperHessenberg)
     for N in (1, 2)
@@ -175,20 +179,14 @@ if isdefined(LinearAlgebra, :UpperHessenberg)
                     },
                 }, b::Arr{<:Any, $N}
             )
-            return wrap(unwrap(A) \ unwrap(b))
+            return wrap(_unwrap_divarg(A) \ _unwrap_divarg(b))
         end
     end
 end
 function Base.:(\)(
         A::LinearAlgebra.Diagonal{T, StaticArraysCore.SVector{N, T}}, b::Arr{<:Any, 1}
     ) where {T, N}
-    return wrap(unwrap(A) \ unwrap(b))
-end
-function Base.:(\)(
-        A::LinearAlgebra.Diagonal{Num, StaticArraysCore.SVector{N, Num}},
-        b::Arr{Num, 1}
-    ) where {N}
-    return wrap(unwrap(A) \ unwrap(b))
+    return wrap(_unwrap_divarg(A) \ _unwrap_divarg(b))
 end
 
 Base.ifelse(x::Num, y::Arr{T, N}, z) where {T, N} = wrap(ifelse(unwrap(x), unwrap(y), unwrap(z)))

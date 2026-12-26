@@ -251,8 +251,10 @@ function LinearAlgebra.det(A::AbstractMatrix{<:_SymScalar}; laplace = true)
             )
         end
     else
-        if istriu(A) || istril(A)
+        if istriu(A)
             return det(UpperTriangular(A))
+        elseif istril(A)
+            return det(LowerTriangular(A))
         end
         return det(lu(A; check = false))
     end
@@ -277,8 +279,10 @@ function _invl(A::AbstractMatrix{<:_SymScalar}; laplace = true)
         end
         return A⁻¹
     else
-        if istriu(A) || istril(A)
+        if istriu(A)
             return inv(UpperTriangular(A))
+        elseif istril(A)
+            return inv(LowerTriangular(A))
         end
         return inv(lu(A; check = false))
     end
