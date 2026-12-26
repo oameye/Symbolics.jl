@@ -230,3 +230,83 @@ let
     terms = sort(strip.(split(m[1], "+")))
     @test terms == ["internal_var___u(1)", "internal_var___u(2)", "internal_var___u(3)"]
 end
+
+@testset "Scalar and vector CNum across CTarget, MATLABTarget, and StanTarget" begin
+    @variables z::Complex w::Complex x y t I
+
+    # CTarget scalar and vector CNum
+    c_sc = build_function(z^2 + im * x + real(z) + imag(w), [z, w], x; target = Symbolics.CTarget())
+    @test occursin("#include <math.h>", c_sc)
+    @test occursin("#include <complex.h>", c_sc)
+    @test occursin("#include <tgmath.h>", c_sc)
+    @test occursin("#undef I", c_sc)
+    @test occursin("void diffeqf(double _Complex* du, const double _Complex* RHS1, const double RHS2)", c_sc)
+    @test occursin("creal(", c_sc)
+    @test occursin("cimag(", c_sc)
+    @test occursin("((double _Complex)_Complex_I)", c_sc)
+    @test !occursin(r"\d+im\b", c_sc)
+
+    c_vec = build_function(CNum[z + (2 - 3im) * x, conj(z)], [z], x; target = Symbolics.CTarget())
+    @test occursin("double _Complex* du", c_vec)
+    @test occursin("((double _Complex)_Complex_I) * 3", c_vec)
+    @test occursin("conj(", c_vec)
+    @test !occursin(r"\d+im\b", c_vec)
+
+    # Real output from complex input keeps `double* du` while typing input `double _Complex*`
+    c_re = build_function(real(z), [z]; target = Symbolics.CTarget())
+    @test occursin("void diffeqf(double* du, const double _Complex* RHS1)", c_re)
+    @test occursin("#include <complex.h>", c_re)
+    @test occursin("#undef I", c_re)
+
+    # Real input and real output with complex subexpression still emits complex headers
+    c_sub = build_function(real(exp(im * x)), x; target = Symbolics.CTarget())
+    @test occursin("void diffeqf(double* du, const double RHS1)", c_sub)
+    @test occursin("#include <complex.h>", c_sub)
+    @test occursin("#include <tgmath.h>", c_sub)
+    @test occursin("#undef I", c_sub)
+    @test occursin("((double _Complex)_Complex_I)", c_sub)
+
+    # User variable named `I` does not collide with C99 `<complex.h>` macro `I`
+    c_ivar = build_function(z + (2 - 3im) * I, [z], I; target = Symbolics.CTarget(), rhsnames = [:z, :I])
+    @test occursin("#undef I", c_ivar)
+    @test occursin("const double I)", c_ivar)
+    @test occursin("((double _Complex)_Complex_I) * 3", c_ivar)
+
+    # CTarget lowers abs, angle, abs2, and cis
+    c_ops = build_function([abs(z) + angle(z) + abs2(z) + abs(x), real(cis(x))], [z], x; target = Symbolics.CTarget())
+    @test occursin("fabs(", c_ops)
+    @test occursin("carg(", c_ops)
+    @test occursin("_sym_abs2(", c_ops)
+    @test occursin("static inline double _sym_abs2(double _Complex z)", c_ops)
+    @test occursin("exp(((double _Complex)_Complex_I) * RHS2)", c_ops)
+    @test !occursin(r"\babs2\(", c_ops)
+    @test !occursin("angle(", c_ops)
+    @test !occursin("cis(", c_ops)
+
+    # Real-only abs2 emits a real helper without complex headers
+    c_abs2_real = build_function(abs2(x), x; target = Symbolics.CTarget())
+    @test occursin("static inline double _sym_abs2(double x)", c_abs2_real)
+    @test !occursin("#include <complex.h>", c_abs2_real)
+
+    # MATLABTarget scalar, vector CNum, abs2, and cis
+    m_sc = build_function(z + (2 + 3im) * x, [z], x; target = Symbolics.MATLABTarget())
+    @test occursin("diffeqf = @(internal_var___t,internal_var___u)", m_sc)
+    @test occursin("complex(2, 3)", m_sc)
+    @test !occursin("im", m_sc)
+
+    m_vec = build_function(CNum[z + im * x, conj(z)], [z], x; target = Symbolics.MATLABTarget())
+    @test occursin("complex(0, 1)", m_vec)
+    @test !occursin("im", m_vec)
+
+    m_ops = build_function(abs2(z) + cis(x), [z], x; target = Symbolics.MATLABTarget())
+    @test occursin("abs(internal_var___u(1)) ^ 2", m_ops)
+    @test occursin("exp(1i * internal_var___p)", m_ops)
+    @test !occursin("abs2", m_ops)
+    @test !occursin("cis", m_ops)
+    @test !occursin("im", m_ops)
+
+    # StanTarget explicitly rejects complex expressions and variables
+    @test_throws ArgumentError build_function(z + x, [z], [x], t; target = Symbolics.StanTarget())
+    @test_throws ArgumentError build_function(CNum[z + x], [z], [x], t; target = Symbolics.StanTarget())
+    @test_throws ArgumentError build_function(real(exp(im * x)), [x], [y], t; target = Symbolics.StanTarget())
+end
