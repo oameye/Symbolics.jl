@@ -45,7 +45,7 @@ Split a long array construction into nested functions where each function calls
 of items in the array. If `multithread` is true, uses threading.
 """
 struct ShardedForm{multithreaded} <: ParallelForm
-    cutoff::Union{Nothing,Int}
+    cutoff::Union{Nothing, Int}
     ncalls::Int
 end
 
@@ -54,7 +54,7 @@ ShardedForm() = ShardedForm(80, 4)
 
 const MultithreadedForm = ShardedForm{true}
 
-MultithreadedForm() = MultithreadedForm(nothing, 2*nthreads())
+MultithreadedForm() = MultithreadedForm(nothing, 2 * nthreads())
 
 function throw_missing_specialization(n)
     throw(ArgumentError("Missing specialization for $n arguments. Check `iip_config`."))
@@ -67,15 +67,40 @@ end
                    parallel=nothing,
                    kwargs...)
 
-Generates a numerically-usable function from a Symbolics `Num`.
+Generates a numerically-usable function from a Symbolics `Num`, a symbolic
+array (`Arr`), or an `AbstractArray` of `Num`s.
 
 Arguments:
 
-- `ex`: The `Num` to compile
+- `ex`: The `Num`, `Arr`, or `AbstractArray` of `Num`s to compile
 - `args`: The arguments of the function
 - `expression`: Whether to generate code or whether to generate the compiled form.
   By default, `expression = Val{true}`, which means that the code for the
   function is returned. If `Val{false}`, then the returned value is compiled.
+
+Return Value:
+
+- If `ex` is a scalar, a single function `f(args...)` is returned which
+  computes the value of the expression.
+- If `ex` is a `Tuple` or `NamedTuple` (possibly nested), a single out-of-place
+  function `f(args...)` is returned which computes a `Tuple` or `NamedTuple` of values.
+- If `ex` is an `AbstractArray` or an `Arr`, a 2-tuple of functions `(f, f!)`
+  is returned:
+    - `f(args...)`: the out-of-place function, which computes and returns the
+      output array.
+    - `f!(out, args...)`: the in-place function, which mutates `out` with the
+      result and returns it.
+
+When `expression = Val{true}`, these are returned as `Expr`s which can be
+`eval`ed into functions. When `expression = Val{false}`, the returned
+functions are compiled `RuntimeGeneratedFunction`s which can be called
+directly, e.g.:
+
+```julia
+f, f! = build_function(ex, args...; expression = Val{false})
+f(args)        # out-of-place evaluation
+f!(out, args)  # in-place evaluation
+```
 
 Keyword Arguments:
 
@@ -86,36 +111,40 @@ Keyword Arguments:
       programming language
     - `MATLABTarget`: Generates an anonymous function for use in MATLAB and Octave
       environments
-- `parallel`: The kind of parallelism to use in the generated function. Defaults
-  to `SerialForm()`, i.e. no parallelism, if `ex` is a single expression or an
-  array containing <= 1500 non-zero expressions. If `ex` is an array of > 1500
-  non-zero expressions, then `ShardedForm(80, 4)` is used. See below for more on
-  `ShardedForm`.
-  Note that the parallel forms are not exported and thus need to be chosen like
-  `Symbolics.SerialForm()`.
+- `parallel`: Controls code splitting for `JuliaTarget`. Code generation is
+  serial by default (`parallel = nothing`, equivalent to `Symbolics.SerialForm()`
+  for materialized arrays). For a large, materialized dense array of scalar
+  expressions, `parallel = Symbolics.ShardedForm()` splits the generated code
+  into smaller functions and can shorten compilation. Each shard must be
+  independent of bindings introduced by `postprocess_fbody`, such as observed
+  variables. Symbolic arrays (`Arr`) ignore `parallel`. Use serial code
+  generation for sparse vectors. Qualify parallel forms with `Symbolics`.
   The choices are:
   - `SerialForm()`: Serial execution.
-  - `ShardedForm(cutoff, ncalls)`: splits the output function into sub-functions
-     which contain at most `cutoff` number of output `rhss`. These sub-functions
-     are called by the top-level function that _build_function returns.
-     This helps in reducing the compile time of the generated function.
+  - `ShardedForm(cutoff, ncalls)`: Splits the generated code into smaller functions
+    called by the top-level function.
   - `MultithreadedForm()`: Multithreaded execution with a static split, evenly
     splitting the number of expressions per thread.
 - `fname`: Used by some targets for the name of the function in the target space.
+- `iip_config`: A 2-tuple of `Bool`s `(oop, iip)` selecting whether the out-of-place
+  and in-place functions are generated. Defaults to `(true, true)`. A variant that
+  is turned off is still returned as a stub so that the 2-tuple shape is kept, and
+  calling the stub throws an `ArgumentError`. Only applies when `ex` is an array
+  (scalar, `Tuple` or `NamedTuple` `ex` returns a single function).
 
 Note that not all build targets support the full compilation interface. Check the
 individual target documentation for details.
 """
-function build_function(args...;target = JuliaTarget(),kwargs...)
-  _build_function(target,args...;kwargs...)
+function build_function(args...; target = JuliaTarget(), kwargs...)
+    return _build_function(target, args...; kwargs...)
 end
 
 # Scalar output
 
 unwrap_nometa(x) = unwrap(x)
-function destructure_arg(arg::Union{AbstractArray, Tuple,NamedTuple}, inbounds, name)
-    if !(arg isa Arr)
-        DestructuredArgs(map(unwrap_nometa, arg), name, inbounds=inbounds, create_bindings=false)
+function destructure_arg(arg::Union{AbstractArray, Tuple, NamedTuple}, inbounds, name)
+    return if !(arg isa Arr)
+        DestructuredArgs(map(unwrap_nometa, arg), name, inbounds = inbounds, create_bindings = false)
     else
         unwrap_nometa(arg)
     end
@@ -123,10 +152,16 @@ end
 destructure_arg(arg, _, _) = unwrap_nometa(arg)
 
 function default_arg_name(i)
-    Symbol("ˍ₋arg$(i)")
+    return Symbol("ˍ₋arg$(i)")
 end
 
 const DEFAULT_OUTSYM = Symbol("ˍ₋out")
+
+_tuple_codegen(x::Tuple) = Code.MakeTuple(map(_tuple_codegen, x))
+_tuple_codegen(x::NamedTuple{names}) where {names} = term(NamedTuple{names}, _tuple_codegen(Tuple(x)))
+_tuple_codegen(x::AbstractArray) = _has_tuple(x) ? _make_array(x, typeof(x)) : x
+_tuple_codegen(x) = x
+_has_tuple(x) = x isa Union{Tuple, NamedTuple} || (x isa AbstractArray && any(_has_tuple, x))
 
 # don't CSE inside operators
 SymbolicUtils.Code.cse_inside_expr(sym, ::Symbolics.Operator) = false
@@ -137,18 +172,21 @@ function SymbolicUtils.Code.cse_inside_expr(sym, ::typeof(getindex))
     return !hasmetadata(x, VariableSource) || SymbolicUtils.is_called_function_symbolic(x)
 end
 
-function _build_function(target::JuliaTarget, op, args...;
-                         conv = toexpr,
-                         expression = Val{true},
-                         expression_module = @__MODULE__(),
-                         checkbounds = false,
-                         states = LazyState(),
-                         linenumbers = true,
-                         wrap_code = nothing,
-                         cse = false,
-                         nanmath = true,
-                         kwargs...)
+function _build_function(
+        target::JuliaTarget, op, args...;
+        conv = toexpr,
+        expression = Val{true},
+        expression_module = @__MODULE__(),
+        checkbounds = false,
+        states = LazyState(),
+        linenumbers = true,
+        wrap_code = nothing,
+        cse = false,
+        nanmath = true,
+        kwargs...
+    )
     op = _recursive_unwrap(op)
+    op isa Union{Tuple, NamedTuple} && (op = _tuple_codegen(op))
     if symtype(op) <: AbstractArray
         if wrap_code === nothing
             wrap_code = (identity, identity)
@@ -167,9 +205,13 @@ function _build_function(target::JuliaTarget, op, args...;
     expr = conv(fun, states)
     if !checkbounds
         @assert Meta.isexpr(expr, :function)
-        expr.args[2] = :(@inbounds begin; $(expr.args[2]); end)
+        expr.args[2] = :(
+            @inbounds begin
+                $(expr.args[2])
+            end
+        )
     end
-    if expression == Val{true}
+    return if expression == Val{true}
         expr
     else
         _build_and_inject_function(expression_module, expr)
@@ -177,23 +219,25 @@ function _build_function(target::JuliaTarget, op, args...;
 end
 
 function get_unimplemented_expr(dargs)
-    Func(dargs, [], term(throw_missing_specialization, length(dargs)))
+    return Func(dargs, [], term(throw_missing_specialization, length(dargs)))
 end
 
 SymbolicUtils.Code.get_rewrites(x::Arr) = SymbolicUtils.Code.get_rewrites(unwrap(x))
 
-function _build_function(target::JuliaTarget, op::Arr, args...;
-                         conv = toexpr,
-                         expression = Val{true},
-                         expression_module = @__MODULE__(),
-                         checkbounds = false,
-                         states = LazyState(),
-                         linenumbers = true,
-                         cse = false,
-                         nanmath = true,
-                         wrap_code = (identity, identity),
-                         iip_config = (true, true),
-                         kwargs...)
+function _build_function(
+        target::JuliaTarget, op::Arr, args...;
+        conv = toexpr,
+        expression = Val{true},
+        expression_module = @__MODULE__(),
+        checkbounds = false,
+        states = LazyState(),
+        linenumbers = true,
+        cse = false,
+        nanmath = true,
+        wrap_code = (identity, identity),
+        iip_config = (true, true),
+        kwargs...
+    )
     op = _recursive_unwrap(op)
     dargs = map((x) -> destructure_arg(x[2], !checkbounds, default_arg_name(x[1])), enumerate(collect(args)))
     states.rewrites[:nanmath] = nanmath
@@ -223,15 +267,23 @@ function _build_function(target::JuliaTarget, op::Arr, args...;
 
     if !checkbounds
         @assert Meta.isexpr(oop_expr, :function)
-        oop_expr.args[2] = :(@inbounds begin; $(oop_expr.args[2]); end)
+        oop_expr.args[2] = :(
+            @inbounds begin
+                $(oop_expr.args[2])
+            end
+        )
         @assert Meta.isexpr(iip_expr, :function)
-        iip_expr.args[2] = :(@inbounds begin; $(iip_expr.args[2]); end)
+        iip_expr.args[2] = :(
+            @inbounds begin
+                $(iip_expr.args[2])
+            end
+        )
     end
-    if expression == Val{true}
+    return if expression == Val{true}
         oop_expr, iip_expr
     else
         _build_and_inject_function(expression_module, oop_expr),
-        _build_and_inject_function(expression_module, iip_expr)
+            _build_and_inject_function(expression_module, iip_expr)
     end
 end
 
@@ -241,10 +293,23 @@ function _build_and_inject_function(mod::Module, ex)
     elseif ex.head == :(->)
         return _build_and_inject_function(mod, Expr(:function, ex.args...))
     end
-    RuntimeGeneratedFunction(mod, mod, ex)
+    return RuntimeGeneratedFunction(mod, mod, _shards_to_rgfs(mod, ex))
 end
 
-toexpr(n::Num, st) = toexpr(value(n), st)
+# Inside a RuntimeGeneratedFunction the inline `MultithreadedForm` shard closures would
+# become opaque closures, and on Julia 1.10/1.11 calling an opaque closure with three or
+# more arguments through `Funcall` segfaults. Compile each shard to its own RGF instead.
+function _shards_to_rgfs(mod::Module, ex)
+    ex isa Expr || return ex
+    args = Any[_shards_to_rgfs(mod, a) for a in ex.args]
+    if ex.head === :call && length(args) == 3 && args[1] === Funcall &&
+            Meta.isexpr(args[2], :function)
+        args[2] = drop_expr(RuntimeGeneratedFunction(mod, mod, args[2]; opaque_closures = false))
+    end
+    return Expr(ex.head, args...)
+end
+
+toexpr(n::SymbolicScalar, st) = toexpr(value(n), st)
 
 function fill_array_with_zero!(x::AbstractArray)
     if eltype(x) <: AbstractArray
@@ -284,7 +349,7 @@ _build_function(target::JuliaTarget, rhss, args...;
                 convert_oop = true, force_SA = false,
                 skipzeros = outputidxs===nothing,
                 fillzeros = skipzeros && !(typeof(rhss)<:SparseMatrixCSC),
-                parallel=SerialForm(), kwargs...)
+                parallel=nothing, kwargs...)
 ```
 
 Generates a Julia function which can then be utilized for further evaluations.
@@ -300,14 +365,16 @@ i.e., f(u,p,args...) for the out-of-place and scalar functions and
 
 Special Keyword Arguments:
 
-- `parallel`: The kind of parallelism to use in the generated function. Defaults
-  to `SerialForm()`, i.e. no parallelism. Note that the parallel forms are not
-  exported and thus need to be chosen like `Symbolics.SerialForm()`.
+- `parallel`: Defaults to `nothing`, which generates serial code like
+  `Symbolics.SerialForm()`. For a large, materialized dense array of scalar
+  expressions, `parallel = Symbolics.ShardedForm()` splits the generated code
+  into smaller functions and can shorten compilation. Each shard must be
+  independent of bindings introduced by `postprocess_fbody`. Use serial code
+  generation for sparse vectors. Qualify parallel forms with `Symbolics`.
   The choices are:
   - `SerialForm()`: Serial execution.
-  - `ShardedForm(cutoff, ncalls)`: splits the output function into sub-functions
-     which contain at most `cutoff` number of output `rhss`. These sub-functions
-     are called by the top-level function that _build_function returns.
+  - `ShardedForm(cutoff, ncalls)`: Splits the generated code into smaller functions
+    called by the top-level function.
   - `MultithreadedForm()`: Multithreaded execution with a static split, evenly
     splitting the number of expressions per thread.
 - `conv`: The conversion function of symbolic types to Expr. By default, this uses
@@ -329,36 +396,46 @@ Special Keyword Arguments:
   filling function is 0.
 - `fillzeros`: Whether to perform `fill(out,0)` before the calculations to ensure
   safety with `skipzeros`.
+- `iip_config`: A 2-tuple of `Bool`s `(oop, iip)` selecting whether the out-of-place
+  and in-place functions are generated. Defaults to `(true, true)`. A variant that
+  is turned off is still returned as a stub so that the 2-tuple shape is kept, and
+  calling the stub throws an `ArgumentError`. Only applies when `rhss` is an array
+  (scalar `rhss` returns a single function).
 """
-function _build_function(target::JuliaTarget, rhss::AbstractArray, args...;
-                       conv=toexpr,
-                       expression = Val{true},
-                       expression_module = @__MODULE__(),
-                       checkbounds = false,
-                       postprocess_fbody=ex -> ex,
-                       linenumbers = false,
-                       outputidxs=nothing,
-                       skipzeros = false,
-                       force_SA = false,
-                       similarto = nothing,
-                       wrap_code = (nothing, nothing),
-                       fillzeros = skipzeros && !(rhss isa SparseMatrixCSC),
-                       states = LazyState(),
-                       iip_config = (true, true),
-                       nanmath = true,
-                       parallel=nothing, cse = false,
-                       optimize = nothing,
-                       kwargs...)
+function _build_function(
+        target::JuliaTarget, rhss::AbstractArray, args...;
+        conv = toexpr,
+        expression = Val{true},
+        expression_module = @__MODULE__(),
+        checkbounds = false,
+        postprocess_fbody = ex -> ex,
+        linenumbers = false,
+        outputidxs = nothing,
+        skipzeros = false,
+        force_SA = false,
+        similarto = nothing,
+        wrap_code = (nothing, nothing),
+        fillzeros = skipzeros && !(rhss isa SparseMatrixCSC),
+        states = LazyState(),
+        iip_config = (true, true),
+        nanmath = true,
+        parallel = nothing, cse = false,
+        optimize = nothing,
+        kwargs...
+    )
     if rhss isa SubArray
         rhss = copy(rhss)
     end
     rhss = _recursive_unwrap(rhss)
     states.rewrites[:nanmath] = nanmath
-    # We cannot switch to ShardedForm because it deadlocks with
-    # RuntimeGeneratedFunctions
-    dargs = map((x) -> destructure_arg(x[2], !checkbounds,
-                                  Symbol("ˍ₋arg$(x[1])")), enumerate([args...]))
-    i = findfirst(x->x isa DestructuredArgs, dargs)
+    # Bindings introduced by postprocess_fbody are local to the outer function.
+    dargs = map(
+        (x) -> destructure_arg(
+            x[2], !checkbounds,
+            Symbol("ˍ₋arg$(x[1])")
+        ), enumerate([args...])
+    )
+    i = findfirst(x -> x isa DestructuredArgs, dargs)
     if similarto === nothing
         similarto = force_SA ? SArray : i === nothing ? Array : dargs[i].name
     end
@@ -376,13 +453,19 @@ function _build_function(target::JuliaTarget, rhss::AbstractArray, args...;
 
     if iip
         out = Sym{VartypeT}(DEFAULT_OUTSYM; type = Any, shape = SymbolicUtils.Unknown(-1))
-        iip_expr = Func(vcat(out, dargs), [], postprocess_fbody(set_array(parallel,
-                                    dargs,
-                                    out,
-                                    outputidxs,
-                                    rhss,
-                                    checkbounds,
-                                    skipzeros)))
+        iip_expr = Func(
+            vcat(out, dargs), [], postprocess_fbody(
+                set_array(
+                    parallel,
+                    dargs,
+                    out,
+                    outputidxs,
+                    rhss,
+                    checkbounds,
+                    skipzeros
+                )
+            )
+        )
         if wrap_code[2] !== nothing
             iip_expr = wrap_code[2](iip_expr)
         end
@@ -395,7 +478,7 @@ function _build_function(target::JuliaTarget, rhss::AbstractArray, args...;
         iip_expr = Code.cse(iip_expr)
     end
 
-    if !isnothing(optimize) 
+    if !isnothing(optimize)
         iip_expr = apply_optimization_rules(iip_expr, states, optimize)
         oop_expr = apply_optimization_rules(oop_expr, states, optimize)
     end
@@ -405,15 +488,23 @@ function _build_function(target::JuliaTarget, rhss::AbstractArray, args...;
 
     if !checkbounds
         @assert Meta.isexpr(oop_expr, :function)
-        oop_expr.args[2] = :(@inbounds begin; $(oop_expr.args[2]); end)
+        oop_expr.args[2] = :(
+            @inbounds begin
+                $(oop_expr.args[2])
+            end
+        )
         @assert Meta.isexpr(iip_expr, :function)
-        iip_expr.args[2] = :(@inbounds begin; $(iip_expr.args[2]); end)
+        iip_expr.args[2] = :(
+            @inbounds begin
+                $(iip_expr.args[2])
+            end
+        )
     end
     if expression == Val{true}
         return oop_expr, iip_expr
     else
         return _build_and_inject_function(expression_module, oop_expr),
-        _build_and_inject_function(expression_module, iip_expr)
+            _build_and_inject_function(expression_module, iip_expr)
     end
 end
 
@@ -423,11 +514,11 @@ _nnz(x::Union{Base.ReshapedArray, LinearAlgebra.Transpose}) = _nnz(parent(x))
 
 function make_array(s, dargs, arr, similarto)
     s !== nothing && Base.@warn("Parallel form of $(typeof(s)) not implemented")
-    _make_array(arr, similarto)
+    return _make_array(arr, similarto)
 end
 
 function make_array(s::SerialForm, dargs, arr, similarto)
-    _make_array(arr, similarto)
+    return _make_array(arr, similarto)
 end
 
 function make_array(s::ShardedForm, closed_args, arr, similarto)
@@ -439,7 +530,10 @@ function make_array(s::ShardedForm, closed_args, arr, similarto)
     arrays = map(slices) do slice
         Func(closed_args, [], _make_array(slice, similarto)), closed_args
     end
-    SpawnFetch{typeof(s)}(first.(arrays), last.(arrays), vcat)
+    return SpawnFetch{typeof(s)}(
+        first.(arrays), last.(arrays),
+        VcatReshape(size(arr))
+    )
 end
 
 struct Funcall{F, T}
@@ -449,39 +543,48 @@ end
 
 (f::Funcall)() = f.f(f.args...)
 
+struct VcatReshape{Dims}
+    dims::Dims
+end
+
+(c::VcatReshape)(xs...) = reshape(vcat(xs...), c.dims)
+
 function toexpr(p::SpawnFetch{MultithreadedForm}, st)
     args = isnothing(p.args) ?
-              Iterators.repeated((), length(p.exprs)) : p.args
+        Iterators.repeated((), length(p.exprs)) : p.args
     spawns = map(p.exprs, args) do thunk, a
-        ex = :($Funcall($(drop_expr(@RuntimeGeneratedFunction(@__MODULE__, toexpr(thunk, st), false))),
-                       ($(toexpr.(a, (st,))...),)))
+        ex = :(
+            $Funcall(
+                $(toexpr(thunk, st)),
+                ($(toexpr.(a, (st,))...),)
+            )
+        )
         quote
-            let
-                task = Base.Task($ex)
+            let task = Base.Task($ex)
                 task.sticky = false
                 Base.schedule(task)
                 task
             end
         end
     end
-    quote
+    return quote
         $(toexpr(p.combine, st))(map(fetch, ($(spawns...),))...)
     end
 end
 
 function toexpr(p::SpawnFetch{ShardedForm{false}}, st)
     args = isnothing(p.args) ?
-              Iterators.repeated((), length(p.exprs)) : p.args
+        Iterators.repeated((), length(p.exprs)) : p.args
     spawns = map(p.exprs, args) do thunk, a
-        :($(drop_expr(@RuntimeGeneratedFunction(@__MODULE__, toexpr(thunk, st), false)))($(toexpr.(a, (st,))...),))
+        :($(drop_expr(@RuntimeGeneratedFunction(@__MODULE__, toexpr(thunk, st), false)))($(toexpr.(a, (st,))...)))
     end
-    quote
+    return quote
         $(toexpr(p.combine, st))($(spawns...))
     end
 end
 
 function nzmap(f, x::Union{Base.ReshapedArray, LinearAlgebra.Transpose})
-    Setfield.@set x.parent = nzmap(f, x.parent)
+    return Accessors.@set x.parent = nzmap(f, x.parent)
 end
 
 function nzmap(f, x::SubArray)
@@ -493,19 +596,19 @@ function nzmap(f, x::SubArray)
             resize!(unview.rowval, n)
         end
     end
-    nzmap(f, unview)
+    return nzmap(f, unview)
 end
 
 function nzmap(f, x::AbstractSparseArray)
-    Setfield.@set x.nzval = nzmap(f, x.nzval)
+    return Accessors.@set x.nzval = nzmap(f, x.nzval)
 end
 
 function nzmap(f, x::UpperTriangular)
-    UpperTriangular(nzmap(f, parent(x)))
+    return UpperTriangular(nzmap(f, parent(x)))
 end
 
 function nzmap(f, x::LowerTriangular)
-    UpperTriangular(nzmap(f, parent(x)))
+    return UpperTriangular(nzmap(f, parent(x)))
 end
 
 nzmap(f, x) = map(f, x)
@@ -514,11 +617,11 @@ _issparse(x::AbstractArray) = issparse(x)
 _issparse(x::Union{SubArray, Base.ReshapedArray, LinearAlgebra.Transpose}) = _issparse(parent(x))
 
 function setparent(arr, val)
-    Setfield.@set arr.parent = val
+    return Accessors.@set arr.parent = val
 end
 
 function set_nzval(arr, val)
-    Setfield.@set arr.nzval = val
+    return Accessors.@set arr.nzval = val
 end
 
 function _make_sparse_array(arr, similarto)
@@ -526,8 +629,12 @@ function _make_sparse_array(arr, similarto)
         newarr = _make_array(parent(arr), typeof(parent(arr)))
         return term(setparent, nzmap(Returns(true), arr), newarr)
     else
-        newarr = _make_array(arr.nzval, Vector{symtype(eltype(arr))})
-        return Let([Assignment(:__reference, term(copy, nzmap(Returns(true), arr)))], term(set_nzval, :__reference, newarr), false)
+        # Empty `nzval` has no eltype to infer; `Int` matches literal constants.
+        output_eltype = isempty(arr.nzval) ? Int : nothing
+        E = eltype(arr)
+        vecT = Vector{is_wrapper_type(E) ? wraps_type(E) : E}
+        newarr = _make_array(arr.nzval, vecT, output_eltype)
+        return Let([Assignment(:__reference, term(copy, nzmap(Returns(true), arr)))], term(set_nzval, :__reference, newarr), true)
     end
 end
 
@@ -538,30 +645,31 @@ function _make_array(rhs::LowerTriangular, similarto)
     return term(LowerTriangular, _make_array(parent(rhs), similarto))
 end
 
-function _make_array(rhss::AbstractArray, similarto)
-    arr = nzmap(x->_make_array(x, similarto), rhss)
-    if _issparse(arr)
+function _make_array(rhss::AbstractArray, similarto, output_eltype = nothing)
+    arr = nzmap(x -> _make_array(x, similarto), rhss)
+    return if _issparse(arr)
         _make_sparse_array(arr, similarto)
     else
-        MakeArray(arr, similarto)
+        MakeArray(arr, similarto, output_eltype)
     end
 end
 
+_make_array(x::Union{Tuple, NamedTuple}, similarto) = _tuple_codegen(x)
 _make_array(x, similarto) = x
 
 ## In-place version
 
 function set_array(p, closed_vars, args...)
     p !== nothing && Base.@warn("Parallel form of $(typeof(p)) not implemented")
-    _set_array(args...)
+    return _set_array(args...)
 end
 
 function set_array(s::SerialForm, closed_vars, args...)
-    _set_array(args...)
+    return _set_array(args...)
 end
 
 function recursive_split(leaf_f, s, out, args, outputidxs, xs)
-    cutoff = isnothing(s.cutoff) ? ceil(Int, length(xs) / (2*s.ncalls)) : s.cutoff
+    cutoff = isnothing(s.cutoff) ? ceil(Int, length(xs) / (2 * s.ncalls)) : s.cutoff
     if length(xs) <= cutoff
         return leaf_f(outputidxs, xs)
     else
@@ -570,22 +678,28 @@ function recursive_split(leaf_f, s, out, args, outputidxs, xs)
         fs = map(slices) do slice
             recursive_split(leaf_f, s, out, args, first.(slice), last.(slice))
         end
-        return Func(args, [],
-                    SpawnFetch{typeof(s)}(fs, [args for f in fs],
-                                          (@inline noop(x...) = nothing)),
-                    [])
+        return Func(
+            args, [],
+            SpawnFetch{typeof(s)}(
+                fs, [args for f in fs],
+                Returns(nothing)
+            ),
+            []
+        )
     end
 end
 
 function set_array(s::ShardedForm, closed_args, out, outputidxs, rhss, checkbounds, skipzeros)
     if rhss isa AbstractSparseArray
-        return set_array(s,
-                         closed_args,
-                         LiteralExpr(:($out.nzval)),
-                         nothing,
-                         rhss.nzval,
-                         checkbounds,
-                         skipzeros)
+        return set_array(
+            s,
+            closed_args,
+            LiteralExpr(:($out.nzval)),
+            nothing,
+            rhss.nzval,
+            checkbounds,
+            skipzeros
+        )
     end
 
     outvar = !(out isa Sym) ? gensym("out") : out
@@ -595,24 +709,33 @@ function set_array(s::ShardedForm, closed_args, out, outputidxs, rhss, checkboun
     end
     all_args = [outvar, closed_args...]
     ex = recursive_split(s, outvar, all_args, outputidxs, rhss) do idxs, xs
-        Func(all_args, [],
-             _set_array(outvar, idxs, xs, checkbounds, skipzeros),
-             [])
+        Func(
+            all_args, [],
+            _set_array(outvar, idxs, xs, checkbounds, skipzeros),
+            []
+        )
     end.body
 
-    return out isa Sym ? ex : LiteralExpr(quote
-        $outvar = $out
-        $ex
-    end)
+    return out isa Sym ? ex : LiteralExpr(
+            quote
+                $outvar = $out
+                $ex
+            end
+        )
 end
 
 function _set_array(out, outputidxs, rhss::AbstractSparseArray, checkbounds, skipzeros)
-    Let([Assignment(Symbol("%$out"), _set_array(LiteralExpr(:($out.nzval)), nothing, rhss.nzval, checkbounds, skipzeros))], out, false)
+    return Let([Assignment(Symbol("%$out"), _set_array(LiteralExpr(:($out.nzval)), nothing, rhss.nzval, checkbounds, skipzeros))], out, false)
 end
 
 function _set_array(out, outputidxs, rhss::AbstractArray, checkbounds, skipzeros)
     if parent(rhss) !== rhss
-        return _set_array(out, outputidxs, parent(rhss), checkbounds, skipzeros)
+        # Sparse parents are written through `out.nzval`. Any other wrapper (e.g.
+        # `Transpose`) may index differently from its parent, so densify it.
+        if _issparse(rhss)
+            return _set_array(out, outputidxs, parent(rhss), checkbounds, skipzeros)
+        end
+        rhss = collect(rhss)
     end
     if outputidxs === nothing
         outputidxs = collect(eachindex(rhss))
@@ -620,7 +743,7 @@ function _set_array(out, outputidxs, rhss::AbstractArray, checkbounds, skipzeros
     indexes = AtIndex[]
     for (i, outi) in enumerate(outputidxs)
         if !(rhss[i] isa AbstractArray) && !(skipzeros && _iszero(rhss[i]))
-            push!(indexes, AtIndex(outi, rhss[i]))
+            push!(indexes, AtIndex(outi, _tuple_codegen(rhss[i])))
         elseif rhss[i] isa AbstractArray
             push!(indexes, AtIndex(outi, _set_array(LiteralExpr(:($out[$outi])), nothing, rhss[outi], checkbounds, skipzeros)))
         end
@@ -631,75 +754,91 @@ end
 _set_array(out, outputidxs, rhs, checkbounds, skipzeros) = rhs
 
 
-function vars_to_pairs(name,vs::Union{Tuple, AbstractArray}, symsdict=Dict())
+function vars_to_pairs(name, vs::Union{Tuple, AbstractArray}, symsdict = Dict())
     vs_names = tosymbol.(vs)
-    for (v,k) in zip(vs_names, vs)
+    for (v, k) in zip(vs_names, vs)
         symsdict[k] = Sym{symtype(k)}(v)
     end
-    exs = [:($name[$i]) for (i, u) ∈ enumerate(vs)]
-    vs_names,exs
+    exs = [:($name[$i]) for (i, u) in enumerate(vs)]
+    return vs_names, exs
 end
-function vars_to_pairs(name,vs, symsdict)
+function vars_to_pairs(name, vs, symsdict)
     symsdict[vs] = Sym{symtype(vs)}(tosymbol(vs))
-    [tosymbol(vs)], [name]
+    return [tosymbol(vs)], [name]
 end
 
-get_varnumber(varop, vars::Vector) =  findfirst(x->isequal(x,varop),vars)
-get_varnumber(varop, var) =  isequal(var,varop) ? 0 : nothing
+get_varnumber(varop, vars::Vector) = findfirst(x -> isequal(x, varop), vars)
+get_varnumber(varop, var) = isequal(var, varop) ? 0 : nothing
 
 function buildvarnumbercache(args...)
     varnumsdict = Pair[]
-    for (argi,arg) in enumerate(args)
-        if isa(arg,AbstractArray)
-            for (eli,el) in enumerate(arg)
-                push!(varnumsdict, el=>(argi,eli))
+    for (argi, arg) in enumerate(args)
+        if isa(arg, AbstractArray)
+            for (eli, el) in enumerate(arg)
+                push!(varnumsdict, el => (argi, eli))
             end
         else
-            push!(varnumsdict ,arg=>(argi,0))
+            push!(varnumsdict, arg => (argi, 0))
         end
     end
     return Dict(varnumsdict)
 end
 
-function numbered_expr(O::BasicSymbolic,varnumbercache,args...;varordering = args[1],offset = 0,
-                       states = LazyState(),
-                       lhsname=:du,rhsnames=[Symbol("MTK$i") for i in 1:length(args)])
+function numbered_expr(
+        O::BasicSymbolic, varnumbercache, args...; varordering = args[1], offset = 0,
+        states = LazyState(),
+        lhsname = :du, rhsnames = [Symbol("MTK$i") for i in 1:length(args)]
+    )
     O = value(O)
     O isa BasicSymbolic || return O
     if (issym(O) || issym(operation(O))) || (iscall(O) && operation(O) == getindex)
-        (j,i) = get(varnumbercache, O, (nothing, nothing))
+        (j, i) = get(varnumbercache, O, (nothing, nothing))
         if !isnothing(j)
-            return i==0 ? :($(rhsnames[j])) : :($(rhsnames[j])[$(i+offset)])
+            return i == 0 ? :($(rhsnames[j])) : :($(rhsnames[j])[$(i + offset)])
         end
     end
-    if iscall(O)
+    return if iscall(O)
         if operation(O) === getindex
             args = arguments(O)
             Expr(:ref, toexpr(args[1], states), toexpr.(args[2:end] .+ offset, (states,))...)
         else
-            Expr(:call, Symbol(operation(O)), (numbered_expr(x,varnumbercache,args...;offset=offset,lhsname=lhsname,
-                                                             rhsnames=rhsnames,varordering=varordering) for x in sorted_arguments(O))...)
+            Expr(
+                :call, Symbol(operation(O)), (
+                    numbered_expr(
+                        x, varnumbercache, args...; offset = offset, lhsname = lhsname,
+                        rhsnames = rhsnames, varordering = varordering
+                    ) for x in sorted_arguments(O)
+                )...
+            )
         end
     elseif issym(O)
-        tosymbol(O, escape=false)
+        tosymbol(O, escape = false)
     else
         O
     end
 end
 
-function numbered_expr(de::Equation,varnumbercache,args...;varordering = args[1],
-                       lhsname=:du,rhsnames=[Symbol("MTK$i") for i in 1:length(args)],offset=0)
+function numbered_expr(
+        de::Equation, varnumbercache, args...; varordering = args[1],
+        lhsname = :du, rhsnames = [Symbol("MTK$i") for i in 1:length(args)], offset = 0
+    )
 
     varordering = value.(args[1])
     var = var_from_nested_derivative(de.lhs)[1]
-    i = findfirst(x->isequal(tosymbol(issym(x) ? x : operation(x), escape=false), tosymbol(var, escape=false)),varordering)
-    :($lhsname[$(i+offset)] = $(numbered_expr(de.rhs,varnumbercache,args...;offset=offset,
-                                              varordering = varordering,
-                                              lhsname = lhsname,
-                                              rhsnames = rhsnames)))
+    i = findfirst(x -> isequal(tosymbol(issym(x) ? x : operation(x), escape = false), tosymbol(var, escape = false)), varordering)
+    return :(
+        $lhsname[$(i + offset)] = $(
+            numbered_expr(
+                de.rhs, varnumbercache, args...; offset = offset,
+                varordering = varordering,
+                lhsname = lhsname,
+                rhsnames = rhsnames
+            )
+        )
+    )
 end
-numbered_expr(c,args...;kwargs...) = c
-numbered_expr(c::Num,args...;kwargs...) = error("Num found")
+numbered_expr(c, args...; kwargs...) = c
+numbered_expr(c::Num, args...; kwargs...) = error("Num found")
 
 
 # The solver introduces "safe" variants of some math functions that handle
@@ -725,11 +864,11 @@ function coperators(expr)
         end
     end
     # Introduce another factor 1 to prevent contraction of terms like "5 * t" to "5t" (not valid C code)
-    if expr.head==:call && expr.args[1]==:* && length(expr.args)==3 && isa(expr.args[2], Real) && isa(expr.args[3], Symbol)
+    if expr.head == :call && expr.args[1] == :* && length(expr.args) == 3 && isa(expr.args[2], Real) && isa(expr.args[3], Symbol)
         push!(expr.args, 1)
-    # Power operator does not exist in C, replace by multiplication or "pow"
-    elseif expr.head==:call && expr.args[1]==:^
-        @assert length(expr.args)==3 "Don't know how to handle ^ operation with <> 2 arguments"
+        # Power operator does not exist in C, replace by multiplication or "pow"
+    elseif expr.head == :call && expr.args[1] == :^
+        @assert length(expr.args) == 3 "Don't know how to handle ^ operation with <> 2 arguments"
         x = expr.args[2]
         n = expr.args[3]
         empty!(expr.args)
@@ -737,7 +876,7 @@ function coperators(expr)
         #   x is a symbol and  n is a small integer
         #   x is a more complex expression and n is ±1
         #   n is exactly 0
-        if (isa(n,Integer) && ((isa(x, Symbol) && abs(n) <= 3) || abs(n) <= 1)) || n==0
+        if (isa(n, Integer) && ((isa(x, Symbol) && abs(n) <= 3) || abs(n) <= 1)) || n == 0
             if n >= 0
                 append!(expr.args, [:*, fill(x, n)...])
                 # fill up with factor 1 so this expr can still be a multiplication
@@ -745,20 +884,41 @@ function coperators(expr)
                     push!(expr.args, 1)
                 end
             else # inverse of the above
-                if n==-1
+                if n == -1
                     term = x
                 else
-                    term = :( ($(x)) ^ ($(-n)))
+                    term = :(($(x))^($(-n)))
                     coperators(term)
                 end
-                append!(expr.args, [:/, 1., term])
+                append!(expr.args, [:/, 1.0, term])
             end
-        #... otherwise use "pow" function
+            #... otherwise use "pow" function
         else
             append!(expr.args, [:pow, x, n])
         end
     end
-    expr
+    return expr
+end
+
+function _check_ctarget_expression(expression)
+    expression == Val{true} && return
+    if expression isa Bool
+        throw(
+            ArgumentError(
+                "CTarget does not accept expression=$(expression) (a Bool). " *
+                    "Pass expression=Val{true} to get the C source as a String, then " *
+                    "compile it yourself (e.g. with Libdl/ccall)."
+            )
+        )
+    else
+        throw(
+            ArgumentError(
+                "CTarget with expression=$(expression) is not supported. " *
+                    "CTarget emits C source code, not Julia; use expression=Val{true} " *
+                    "and compile the generated C yourself (e.g. with Libdl/ccall)."
+            )
+        )
+    end
 end
 
 
@@ -773,52 +933,47 @@ _build_function(target::CTarget, eqs::Array{<:Equation}, args...;
                 libpath=tempname(), compiler=:gcc)
 ```
 
-This builds an in-place C function. Only works on arrays of equations. If
-`expression == Val{false}`, then this builds a function in C, compiles it,
-and returns a lambda to that compiled function. These special keyword arguments
-control the compilation:
-
-- libpath: the path to store the binary. Defaults to a temporary path.
-- compiler: which C compiler to use. Defaults to `:gcc`, which is currently the
-  only available option.
+This builds an in-place C function. Only works on arrays of equations.
+`expression` must be `Val{true}` (the default); the return value is C source
+code as a `String`. `expression=Val{false}` is not supported because CTarget
+emits C, not Julia, and Symbolics cannot guarantee a C compiler or library path.
+Pass `expression=Val{true}` (not a `Bool` such as `true`). The keyword
+arguments `libpath` and `compiler` are accepted for API compatibility but are
+unused.
 """
-function _build_function(target::CTarget, eqs::Array{<:Equation}, args...;
-                         conv = toexpr, expression = Val{true},
-                         fname = :diffeqf,
-                         lhsname=:du,rhsnames=[Symbol("RHS$i") for i in 1:length(args)],
-                         libpath=tempname(),compiler=:gcc)
+function _build_function(
+        target::CTarget, eqs::Array{<:Equation}, args...;
+        conv = toexpr, expression = Val{true},
+        fname = :diffeqf,
+        lhsname = :du, rhsnames = [Symbol("RHS$i") for i in 1:length(args)],
+        libpath = tempname(), compiler = :gcc
+    )
 
     @warn "build_function(::Array{<:Equation}...) is deprecated. Use build_function(::AbstractArray...) instead."
 
-    varnumbercache = buildvarnumbercache(args...)
-    differential_equation = string(join([numbered_expr(eq,varnumbercache,args...,lhsname=lhsname,
-                                  rhsnames=rhsnames,offset=-1) for
-                                  (i, eq) ∈ enumerate(eqs)],";\n  "),";")
+    _check_ctarget_expression(expression)
 
-    argstrs = join(vcat("double* $(lhsname)",[typeof(args[i])<:AbstractArray ? "double* $(rhsnames[i])" : "double $(rhsnames[i])" for i in 1:length(args)]),", ")
+    varnumbercache = buildvarnumbercache(args...)
+    differential_equation = string(
+        join(
+            [
+                numbered_expr(
+                    eq, varnumbercache, args..., lhsname = lhsname,
+                    rhsnames = rhsnames, offset = -1
+                ) for
+                    (i, eq) in enumerate(eqs)
+            ], ";\n  "
+        ), ";"
+    )
+
+    argstrs = join(vcat("double* $(lhsname)", [typeof(args[i]) <: AbstractArray ? "double* $(rhsnames[i])" : "double $(rhsnames[i])" for i in 1:length(args)]), ", ")
     ex = """
     void $fname($(argstrs...)) {
       $differential_equation
     }
     """
 
-    if expression == Val{true}
-        return ex
-    else
-        @assert compiler == :gcc
-        ex = build_function(eqs,args...;target=Symbolics.CTarget())
-        open(`gcc -fPIC -O3 -msse3 -xc -shared -o $(libpath * "." * Libdl.dlext) -`, "w") do f
-            print(f, ex)
-        end
-        drop_expr(@RuntimeGeneratedFunction(@__MODULE__,
-                                            :((du::Array{Float64},u::Array{Float64},p::Array{Float64},t::Float64)
-                                              -> ccall(("diffeqf", $libpath),
-                                                       Cvoid, (Ptr{Float64},
-                                                               Ptr{Float64},
-                                                               Ptr{Float64},
-                                                               Float64), du, u,
-                                                               p, t)), false))
-    end
+    return ex
 end
 
 
@@ -837,74 +992,66 @@ _build_function(target::CTarget, ex::AbstractArray, args...;
                 compiler    = :gcc)
 ```
 
-This builds an in-place C function. Only works on expressions. If
-`expression == Val{false}`, then this builds a function in C, compiles it,
-and returns a lambda to that compiled function. These special keyword arguments
-control the compilation:
-
-- libpath: the path to store the binary. Defaults to a temporary path.
-- compiler: which C compiler to use. Defaults to :gcc, which is currently the
-  only available option.
+This builds an in-place C function. Only works on expressions.
+`expression` must be `Val{true}` (the default); the return value is C source
+code as a `String`. `expression=Val{false}` is not supported because CTarget
+emits C, not Julia, and Symbolics cannot guarantee a C compiler or library path.
+Pass `expression=Val{true}` (not a `Bool` such as `true`). The keyword
+arguments `libpath` and `compiler` are accepted for API compatibility but are
+unused.
 """
-function _build_function(target::CTarget, ex::AbstractArray, args...;
-                         columnmajor = true,
-                         conv        = toexpr,
-                         expression  = Val{true},
-                         fname       = :diffeqf,
-                         lhsname     = :du,
-                         rhsnames    = [Symbol("RHS$i") for i in 1:length(args)],
-                         libpath     = tempname(),
-                         compiler    = :gcc)
+function _build_function(
+        target::CTarget, ex::AbstractArray, args...;
+        columnmajor = true,
+        conv = toexpr,
+        expression = Val{true},
+        fname = :diffeqf,
+        lhsname = :du,
+        rhsnames = [Symbol("RHS$i") for i in 1:length(args)],
+        libpath = tempname(),
+        compiler = :gcc
+    )
+
+    _check_ctarget_expression(expression)
 
     if !columnmajor
-        return _build_function(target, hcat([row for row ∈ eachrow(ex)]...), args...;
-                               columnmajor = true,
-                               conv        = conv,
-                               fname       = fname,
-                               lhsname     = lhsname,
-                               rhsnames    = rhsnames,
-                               libpath     = libpath,
-                               compiler    = compiler)
+        return _build_function(
+            target, hcat([row for row in eachrow(ex)]...), args...;
+            columnmajor = true,
+            conv = conv,
+            expression = expression,
+            fname = fname,
+            lhsname = lhsname,
+            rhsnames = rhsnames,
+            libpath = libpath,
+            compiler = compiler
+        )
     end
 
 
     varnumbercache = buildvarnumbercache(args...)
     equations = Vector{String}()
-    for col ∈ 1:size(ex,2)
-        for row ∈ 1:size(ex,1)
-            lhs = string(lhsname, "[", (col-1) * size(ex,1) + row-1, "]")
-            rhs = numbered_expr(value(ex[row, col]), varnumbercache, args...;
-                                lhsname  = lhsname,
-                                rhsnames = rhsnames,
-                                offset   = -1) |> coperators |> string  # Filter through coperators to produce valid C code in more cases
+    for col in 1:size(ex, 2)
+        for row in 1:size(ex, 1)
+            lhs = string(lhsname, "[", (col - 1) * size(ex, 1) + row - 1, "]")
+            rhs = numbered_expr(
+                value(ex[row, col]), varnumbercache, args...;
+                lhsname = lhsname,
+                rhsnames = rhsnames,
+                offset = -1
+            ) |> coperators |> string  # Filter through coperators to produce valid C code in more cases
             push!(equations, string(lhs, " = ", rhs, ";"))
         end
     end
 
-    argstrs = join(vcat("double* $(lhsname)",[typeof(args[i])<:AbstractArray ? "const double* $(rhsnames[i])" : "const double $(rhsnames[i])" for i in 1:length(args)]),", ")
+    argstrs = join(vcat("double* $(lhsname)", [typeof(args[i]) <: AbstractArray ? "const double* $(rhsnames[i])" : "const double $(rhsnames[i])" for i in 1:length(args)]), ", ")
 
     ccode = """
     #include <math.h>
-    void $fname($(argstrs...)) {$([string("\n  ", eqn) for eqn ∈ equations]...)\n}
+    void $fname($(argstrs...)) {$([string("\n  ", eqn) for eqn in equations]...)\n}
     """
 
-    if expression == Val{true}
-        return ccode
-    else
-        @assert compiler == :gcc
-        open(`gcc -fPIC -O3 -msse3 -xc -shared -o $(libpath * "." * Libdl.dlext) -`, "w") do f
-            print(f, ccode)
-        end
-        drop_expr(@RuntimeGeneratedFunction(@__MODULE__,
-                                            :((du::Array{Float64},u::Array{Float64},p::Array{Float64},t::Float64)
-                                              -> ccall(("diffeqf", $libpath),
-                                                       Cvoid, (Ptr{Float64},
-                                                               Ptr{Float64},
-                                                               Ptr{Float64},
-                                                               Float64), du, u,
-                                                       p, t)), false))
-    end
-
+    return ccode
 end
 _build_function(target::CTarget, ex::Num, args...; kwargs...) = _build_function(target, [ex], args...; kwargs...)
 
@@ -923,23 +1070,33 @@ This builds an in-place Stan function compatible with the Stan differential equa
 Unlike other build targets, this one requires `(vs, ps, iv)` as the function arguments.
 Only allowed on arrays of equations.
 """
-function _build_function(target::StanTarget, eqs::Array{<:Equation}, vs, ps, iv;
-                         conv = toexpr, expression = Val{true},
-                         fname = :diffeqf, lhsname=:internal_var___du,
-                         rhsnames=[:internal_var___u,:internal_var___p,:internal_var___t])
+function _build_function(
+        target::StanTarget, eqs::Array{<:Equation}, vs, ps, iv;
+        conv = toexpr, expression = Val{true},
+        fname = :diffeqf, lhsname = :internal_var___du,
+        rhsnames = [:internal_var___u, :internal_var___p, :internal_var___t]
+    )
 
     @warn "build_function(::Array{<:Equation}...) is deprecated. Use build_function(::AbstractArray...) instead."
     @assert expression == Val{true}
 
-    varnumbercache = buildvarnumbercache(vs,ps...)
+    varnumbercache = buildvarnumbercache(vs, ps...)
     par_str = join(["real $(rhsnames[2])_$i" for i in 1:length(ps)], ", ")
     rhsnames_mod = [:internal_var___u, [Symbol("$(rhsnames[2])_$i") for i in 1:length(ps)]..., :internal_var___t]
-    differential_equation = string(join([numbered_expr(eq,varnumbercache,vs,ps,lhsname=lhsname,
-                                   rhsnames=rhsnames_mod) for
-                                   (i, eq) ∈ enumerate(eqs)],";\n  "),";")
+    differential_equation = string(
+        join(
+            [
+                numbered_expr(
+                    eq, varnumbercache, vs, ps, lhsname = lhsname,
+                    rhsnames = rhsnames_mod
+                ) for
+                    (i, eq) in enumerate(eqs)
+            ], ";\n  "
+        ), ";"
+    )
 
 
-    """
+    return """
     vector $fname(real $(conv(iv)),vector $(rhsnames[1]), $par_str) {
       vector[$(length(eqs))] $lhsname;
       $differential_equation
@@ -964,42 +1121,48 @@ This builds an in-place Stan function compatible with the Stan differential equa
 Unlike other build targets, this one requires `(vs, ps, iv)` as the function arguments.
 Only allowed on expressions, and arrays of expressions.
 """
-function _build_function(target::StanTarget, ex::AbstractArray, vs, ps, iv;
-                         columnmajor = true,
-                         conv        = toexpr,
-                         expression  = Val{true},
-                         fname       = :diffeqf, lhsname=:internal_var___du,
-                         rhsnames    =  [:internal_var___u,:internal_var___p,:internal_var___t])
+function _build_function(
+        target::StanTarget, ex::AbstractArray, vs, ps, iv;
+        columnmajor = true,
+        conv = toexpr,
+        expression = Val{true},
+        fname = :diffeqf, lhsname = :internal_var___du,
+        rhsnames = [:internal_var___u, :internal_var___p, :internal_var___t]
+    )
 
     @assert expression == Val{true}
 
     if !columnmajor
-        return _build_function(target, hcat([row for row ∈ eachrow(ex)]...), vs, ps, iv;
-                            columnmajor = true,
-                            conv        = conv,
-                            expression  = expression,
-                            fname       = fname,
-                            lhsname     = lhsname,
-                            rhsnames    = rhsnames)
+        return _build_function(
+            target, hcat([row for row in eachrow(ex)]...), vs, ps, iv;
+            columnmajor = true,
+            conv = conv,
+            expression = expression,
+            fname = fname,
+            lhsname = lhsname,
+            rhsnames = rhsnames
+        )
     end
 
-    varnumbercache = buildvarnumbercache(vs,ps,iv)
+    varnumbercache = buildvarnumbercache(vs, ps, iv)
     equations = Vector{String}()
-    for col ∈ 1:size(ex,2)
-        for row ∈ 1:size(ex,1)
-            lhs = string(lhsname, "[", (col-1) * size(ex,1) + row, "]")
-            rhs = numbered_expr(value(ex[row, col]), varnumbercache, vs, ps, iv;
-                                lhsname  = lhsname,
-                                rhsnames = rhsnames,
-                                offset   = 0) |> string
+    for col in 1:size(ex, 2)
+        for row in 1:size(ex, 1)
+            lhs = string(lhsname, "[", (col - 1) * size(ex, 1) + row, "]")
+            rhs = numbered_expr(
+                value(ex[row, col]), varnumbercache, vs, ps, iv;
+                lhsname = lhsname,
+                rhsnames = rhsnames,
+                offset = 0
+            ) |> string
             push!(equations, string(lhs, " = ", rhs, ";"))
         end
     end
 
-    """
+    return """
     vector $fname(real $(conv(iv)),vector $(rhsnames[1]),vector $(rhsnames[2])) {
       vector[$(length(equations))] $lhsname;
-    $([eqn == equations[end] ? string("  ", eqn) : string("  ", eqn, "\n") for eqn ∈ equations]...)
+    $([eqn == equations[end] ? string("  ", eqn) : string("  ", eqn, "\n") for eqn in equations]...)
       return $lhsname;
     }
     """
@@ -1020,23 +1183,31 @@ This builds an out of place anonymous function `@(t,rhsnames[1])` to be used in 
 Compatible with the MATLAB differential equation solvers. Only allowed on expressions,
 and arrays of expressions.
 """
-function _build_function(target::MATLABTarget, eqs::Array{<:Equation}, args...;
-                         conv = toexpr, expression = Val{true},
-                         fname = :diffeqf, lhsname=:internal_var___du,
-                         rhsnames=[:internal_var___u,:internal_var___p,:internal_var___t])
+function _build_function(
+        target::MATLABTarget, eqs::Array{<:Equation}, args...;
+        conv = toexpr, expression = Val{true},
+        fname = :diffeqf, lhsname = :internal_var___du,
+        rhsnames = [:internal_var___u, :internal_var___p, :internal_var___t]
+    )
 
     @warn "build_function(::Array{<:Equation}...) is deprecated. Use build_function(::AbstractArray...) instead."
     @assert expression == Val{true}
 
     varnumbercache = buildvarnumbercache(args...)
-    matstr = join([numbered_expr(eq.rhs,varnumbercache,args...,lhsname=lhsname,
-                                  rhsnames=rhsnames) for
-                                  (i, eq) ∈ enumerate(eqs)],"; ")
+    matstr = join(
+        [
+            numbered_expr(
+                eq.rhs, varnumbercache, args..., lhsname = lhsname,
+                rhsnames = rhsnames
+            ) for
+                (i, eq) in enumerate(eqs)
+        ], "; "
+    )
 
-    matstr = replace(matstr,"["=>"(")
-    matstr = replace(matstr,"]"=>")")
-    matstr = "$fname = @($(rhsnames[3]),$(rhsnames[1])) ["*matstr*"];"
-    matstr
+    matstr = replace(matstr, "[" => "(")
+    matstr = replace(matstr, "]" => ")")
+    matstr = "$fname = @($(rhsnames[3]),$(rhsnames[1])) [" * matstr * "];"
+    return matstr
 end
 
 """
@@ -1056,44 +1227,50 @@ This builds an out of place anonymous function @(t,rhsnames[1]) to be used in MA
 Compatible with the MATLAB differential equation solvers. Only allowed on expressions,
 and arrays of expressions.
 """
-function _build_function(target::MATLABTarget, ex::AbstractArray, args...;
-                         columnmajor = true,
-                         conv        = toexpr,
-                         expression  = Val{true},
-                         fname       = :diffeqf,
-                         lhsname     = :internal_var___du,
-                         rhsnames    = [:internal_var___u,:internal_var___p,:internal_var___t])
+function _build_function(
+        target::MATLABTarget, ex::AbstractArray, args...;
+        columnmajor = true,
+        conv = toexpr,
+        expression = Val{true},
+        fname = :diffeqf,
+        lhsname = :internal_var___du,
+        rhsnames = [:internal_var___u, :internal_var___p, :internal_var___t]
+    )
 
     @assert expression == Val{true}
 
     if !columnmajor
-        return _build_function(target, hcat([row for row ∈ eachrow(ex)]...), args...;
-                               columnmajor = true,
-                               conv        = conv,
-                               expression  = expression,
-                               fname       = fname,
-                               lhsname     = lhsname,
-                               rhsnames    = rhsnames)
+        return _build_function(
+            target, hcat([row for row in eachrow(ex)]...), args...;
+            columnmajor = true,
+            conv = conv,
+            expression = expression,
+            fname = fname,
+            lhsname = lhsname,
+            rhsnames = rhsnames
+        )
     end
 
     varnumbercache = buildvarnumbercache(args...)
     matstr = ""
-    for row ∈ 1:size(ex,1)
+    for row in 1:size(ex, 1)
         row_strings = Vector{String}()
-        for col ∈ 1:size(ex,2)
-            lhs = string(lhsname, "[", (col-1) * size(ex,1) + row-1, "]")
-            rhs = numbered_expr(value(ex[row, col]), varnumbercache, args...;
-                                lhsname  = lhsname,
-                                rhsnames = rhsnames,
-                                offset   = 0) |> string
+        for col in 1:size(ex, 2)
+            lhs = string(lhsname, "[", (col - 1) * size(ex, 1) + row - 1, "]")
+            rhs = numbered_expr(
+                value(ex[row, col]), varnumbercache, args...;
+                lhsname = lhsname,
+                rhsnames = rhsnames,
+                offset = 0
+            ) |> string
             push!(row_strings, rhs)
         end
         matstr = matstr * "  " * join(row_strings, ", ") * ";\n"
     end
 
-    matstr = replace(matstr,"["=>"(")
-    matstr = replace(matstr,"]"=>")")
-    matstr = "$fname = @($(rhsnames[3]),$(rhsnames[1])) [\n"*matstr*"];\n"
+    matstr = replace(matstr, "[" => "(")
+    matstr = replace(matstr, "]" => ")")
+    matstr = "$fname = @($(rhsnames[3]),$(rhsnames[1])) [\n" * matstr * "];\n"
 
     return matstr
 

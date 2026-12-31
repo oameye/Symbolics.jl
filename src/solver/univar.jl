@@ -11,7 +11,7 @@ end
 function get_roots_deg1(expression, x)
     subs, filtered_expr = filter_poly(expression, x)
     coeffs, = polynomial_coeffs(filtered_expr, [x])
-    get_roots_deg1(expression, x, subs, coeffs)
+    return get_roots_deg1(expression, x, subs, coeffs)
 end
 
 function get_deg2_with_coeffs(a, b, c)
@@ -39,6 +39,25 @@ function get_roots_deg2(expression, x)
     return [root1, root2]
 end
 
+"""
+    cardano_cube_roots(Q, R)
+
+The cube roots `S` and `T` of `R ± √(Q^3 + R^2)` in Cardano's formula, which must satisfy
+`S * T == -Q`. The cube roots of `scbrt` do so for real `Q` and `R`. For complex constants
+their branches are independent, so `T` follows from the larger, and hence nonzero, root `S`.
+"""
+function cardano_cube_roots(Q, R)
+    D = term(ssqrt, Q^3 + R^2)
+    plus, minus = R + D, R - D
+    q, r = symbolic_to_float(Q), symbolic_to_float(R)
+    if !(q isa Number && r isa Number) || (q isa Real && r isa Real) || (iszero(q) && iszero(r))
+        return term(scbrt, plus), term(scbrt, minus)
+    end
+    larger = abs(symbolic_to_float(plus)) >= abs(symbolic_to_float(minus)) ? plus : minus
+    S = term(scbrt, larger)
+    return S, -Q / S
+end
+
 function get_roots_deg3(expression, x)
     subs, filtered_expr = filter_poly(expression, x)
     coeffs, constant = polynomial_coeffs(filtered_expr, [x])
@@ -51,12 +70,11 @@ function get_roots_deg3(expression, x)
     Q = (((3 * a * c) - b^2)) / (9a^2)
     R = ((9 * a * b * c - ((27 * (a^2) * d) + 2b^3))) / (54a^3)
 
-    S = term(scbrt, (R + term(ssqrt, (Q^3 + R^2))))
-    T = term(scbrt, (R - term(ssqrt, (Q^3 + R^2))))
+    S, T = cardano_cube_roots(Q, R)
 
     root1 = S + T - (b / (3 * a))
-    root2 = -((S + T) / 2) - (b // (3 * a)) + (im * (term(ssqrt, 3)) / 2) * (S - T)
-    root3 = -((S + T) / 2) - (b // (3 * a)) - (im * (term(ssqrt, 3)) / 2) * (S - T)
+    root2 = -((S + T) / 2) - exact_div(b, 3 * a) + (im * (term(ssqrt, 3)) / 2) * (S - T)
+    root3 = -((S + T) / 2) - exact_div(b, 3 * a) - (im * (term(ssqrt, 3)) / 2) * (S - T)
 
     return [root1, root2, root3]
 end
@@ -70,11 +88,11 @@ function get_roots_deg4(expression, x)
     results = (bigify(unwrap(ssubs(get(coeffs, x^i, 0), subs))) for i in 4:-1:0)
     a, b, c, d, e = results
 
-    p = (8(a * c) - 3(b^2)) // (8(a^2))
+    p = exact_div(8(a * c) - 3(b^2), 8(a^2))
 
-    q = (b^3 - 4(a * b * c) + 8(d * a^2)) // (8 * a^3)
+    q = exact_div(b^3 - 4(a * b * c) + 8(d * a^2), 8 * a^3)
 
-    r = (-3(b^4) + 256(e * a^3) - 64(d * b * a^2) + 16(c * (b^2) * a)) // (256 * a^4)
+    r = exact_div(-3(b^4) + 256(e * a^3) - 64(d * b * a^2) + 16(c * (b^2) * a), 256 * a^4)
 
     m = gensym()
     m = (@variables $m)[1]
@@ -98,7 +116,7 @@ function get_roots_deg4(expression, x)
 
     arr = get_yroots(m, p, q)
     for i in eachindex(arr)
-        arr[i] -= unwrap(b // 4a)
+        arr[i] -= unwrap(exact_div(b, 4a))
     end
 
     return arr
